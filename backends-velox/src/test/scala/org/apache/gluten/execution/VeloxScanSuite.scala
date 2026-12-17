@@ -19,7 +19,7 @@ package org.apache.gluten.execution
 import org.apache.gluten.backendsapi.velox.VeloxBackendSettings
 import org.apache.gluten.benchmarks.RandomParquetDataGenerator
 import org.apache.gluten.config.{GlutenConfig, VeloxConfig}
-import org.apache.gluten.utils.VeloxFileSystemValidationJniWrapper
+import org.apache.gluten.utils.{Arm, VeloxFileSystemValidationJniWrapper}
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{DataFrame, Row}
@@ -30,6 +30,8 @@ import org.apache.spark.sql.types._
 import org.apache.spark.util.SparkVersionUtil
 
 import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.util.HadoopInputFile
 
 import scala.reflect.ClassTag
 
@@ -86,6 +88,61 @@ class VeloxScanSuite extends VeloxWholeStageTransformerSuite {
               }
           }
           assert(exist)
+      }
+    }
+  }
+
+  test("Parquet data filter pushdown follows the Spark setting for V1 and V2 scans") {
+    withTempPath {
+      path =>
+        spark
+          .range(0, 4, 1, 1)
+          .selectExpr("if(id = 3, double('NaN'), double(id + 1)) as c")
+          .write
+          .parquet(path.getCanonicalPath)
+        for {
+          v1Sources <- Seq("parquet", "")
+          pushdown <- Seq(true, false)
+        } {
+          withSQLConf(
+            SQLConf.USE_V1_SOURCE_LIST.key -> v1Sources,
+            SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> pushdown.toString) {
+            val df = spark.read.parquet(path.getCanonicalPath).where("c > 1.0")
+            checkAnswer(df, Seq(Row(2.0), Row(3.0), Row(Double.NaN)))
+            val scans = getExecutedPlan(df).collect { case s: BasicScanExecTransformer => s }
+            assert(scans.size == 1)
+            assert(scans.head.filterExprs().exists(_.isInstanceOf[GreaterThan]) == pushdown)
+          }
+        }
+    }
+  }
+
+  for ((version, v1Sources) <- Seq("V1" -> "parquet", "V2" -> "")) {
+    test(s"$version Parquet scan keeps NaN above a finite footer maximum with pushdown disabled") {
+      withSQLConf(
+        SQLConf.USE_V1_SOURCE_LIST.key -> v1Sources,
+        SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
+        // Avoid Gluten's whole-plan ANSI fallback so Spark 4 also exercises the native scan.
+        SQLConf.ANSI_ENABLED.key -> "false"
+      ) {
+        // PyArrow wrote [1.0, 2.0, 3.0, NaN] but excluded NaN from the row group's bounds.
+        val path =
+          new Path(getClass.getResource("/datasource/parquet/nan-excluded-max.parquet").toURI)
+        val input = HadoopInputFile.fromPath(path, spark.sessionState.newHadoopConf())
+        Arm.withResource(ParquetFileReader.open(input)) {
+          reader =>
+            val blocks = reader.getFooter.getBlocks
+            assert(blocks.size() == 1)
+            assert(blocks.get(0).getColumns.get(0).getStatistics.genericGetMax == Double.box(3.0))
+        }
+
+        val df = spark.read.parquet(path.toString).where("c >= 100.0")
+        if (v1Sources.nonEmpty) {
+          checkGlutenPlan[FileSourceScanExecTransformer](df)
+        } else {
+          checkGlutenPlan[BatchScanExecTransformer](df)
+        }
+        checkAnswer(df, Seq(Row(Double.NaN)))
       }
     }
   }
@@ -403,6 +460,80 @@ class VeloxScanSuite extends VeloxWholeStageTransformerSuite {
         }
         checkAnswer(df, expected)
         checkGlutenPlan[FileSourceScanExecTransformer](df)
+    }
+  }
+
+  test("fall back the scan when ignoreCorruptFiles is set") {
+    // Reads a dir of the format and a dir whose only data file isn't of that format.
+    def readWithCorruptFile(
+        format: String,
+        basePath: String,
+        options: Map[String, String]): DataFrame = {
+      val good = new Path(basePath, "good")
+      val corrupt = new Path(basePath, "corrupt")
+      spark.range(1).toDF("a").write.format(format).save(good.toString)
+      spark.range(1, 2).toDF("a").write.format(format).save(corrupt.toString)
+      val fs = FileSystem.get(spark.sessionState.newHadoopConf())
+      fs.listStatus(corrupt)
+        .filter(f => f.isFile && !f.getPath.getName.startsWith("_"))
+        .foreach {
+          f =>
+            val out = fs.create(f.getPath, true)
+            try out.write(s"not a $format file".getBytes)
+            finally out.close()
+        }
+      // The schema is given, so reading the footers to infer it doesn't hit the corrupt file.
+      spark.read
+        .schema("a LONG")
+        .options(options)
+        .format(format)
+        .load(good.toString, corrupt.toString)
+    }
+
+    def isOffloaded(df: DataFrame): Boolean =
+      df.queryExecution.executedPlan.collect { case s: BasicScanExecTransformer => s }.nonEmpty
+
+    // (spark.sql.files.ignoreCorruptFiles, read options, expected to ignore the corrupt file)
+    val cases = Seq(
+      ("true", Map.empty[String, String], true),
+      ("false", Map("ignoreCorruptFiles" -> "true"), true),
+      ("false", Map.empty[String, String], false),
+      ("true", Map("ignoreCorruptFiles" -> "false"), false)
+    )
+    // The format in the V1 source list uses the V1 scan, "" uses the V2 scan.
+    for {
+      format <- Seq("parquet", "orc")
+      v1Sources <- Seq(format, "")
+      (conf, options, ignored) <- cases
+    } {
+      withTempDir {
+        dir =>
+          withSQLConf(
+            SQLConf.USE_V1_SOURCE_LIST.key -> v1Sources,
+            SQLConf.IGNORE_CORRUPT_FILES.key -> conf) {
+            val df = readWithCorruptFile(format, dir.getCanonicalPath, options)
+            if (ignored) {
+              checkAnswer(df, Seq(Row(0)))
+            } else {
+              intercept[Exception](df.collect())
+            }
+            // The native scan fails on a corrupt file, so it must fall back when Spark
+            // would skip the file, and only then.
+            assert(isOffloaded(df) == !ignored)
+          }
+      }
+    }
+
+    // With the fallback disabled, the scan stays native and fails on the corrupt file
+    withTempDir {
+      dir =>
+        withSQLConf(
+          SQLConf.IGNORE_CORRUPT_FILES.key -> "true",
+          GlutenConfig.SCAN_FALLBACK_ON_IGNORE_CORRUPT_FILES_ENABLED.key -> "false") {
+          val df = readWithCorruptFile("parquet", dir.getCanonicalPath, Map.empty)
+          intercept[Exception](df.collect())
+          assert(isOffloaded(df))
+        }
     }
   }
 }

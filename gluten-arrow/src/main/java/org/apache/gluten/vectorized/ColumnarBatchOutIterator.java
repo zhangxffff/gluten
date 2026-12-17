@@ -16,23 +16,18 @@
  */
 package org.apache.gluten.vectorized;
 
+import org.apache.gluten.backendsapi.BackendsApiManager;
 import org.apache.gluten.columnarbatch.ColumnarBatches;
 import org.apache.gluten.exception.GlutenException;
 import org.apache.gluten.iterator.ClosableIterator;
 import org.apache.gluten.runtime.Runtime;
 import org.apache.gluten.runtime.RuntimeAware;
 
-import org.apache.spark.QueryContext;
-import org.apache.spark.SparkRuntimeException;
-import org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException;
+import org.apache.spark.SparkThrowable;
+import org.apache.spark.sql.errors.NativeErrorTranslator;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
-import org.apache.spark.util.SparkVersionUtil;
 
 import java.io.IOException;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-
-import scala.collection.immutable.Map;
 
 public class ColumnarBatchOutIterator extends ClosableIterator<ColumnarBatch>
     implements RuntimeAware {
@@ -139,81 +134,22 @@ public class ColumnarBatchOutIterator extends ClosableIterator<ColumnarBatch>
     nativeRequestBarrier(iterHandle);
   }
 
-  // Velox's message when a char or varchar value is longer than its declared length.
-  private static final Pattern CHAR_VARCHAR_LENGTH_EXCEEDED =
-      Pattern.compile("Exceeds allowed length limitation: (\\d+)");
-
-  // Velox's message when assert_not_null finds a null in a non-nullable field.
-  private static final Pattern NOT_NULL_ASSERT_VIOLATED =
-      Pattern.compile("^Reason: Null value appeared in non-nullable field$", Pattern.MULTILINE);
-
-  /**
-   * Translates a Velox type conversion error into a SchemaColumnConvertNotSupportedException.
-   * Returns null if the message does not indicate a type conversion error.
-   */
-  private static RuntimeException translateToSchemaException(String msg) {
-    if (msg.contains("not allowed for requested type") || msg.contains("Not a valid type for")) {
-      return new SchemaColumnConvertNotSupportedException("unknown", msg, "unknown");
-    }
-    return null;
-  }
-
-  /**
-   * Translates a Velox char/varchar length check failure into the exception Spark throws for a
-   * value longer than its declared length. Returns null if the message does not indicate one.
-   */
-  private static RuntimeException translateToCharVarcharLengthException(String msg, Exception e) {
-    Matcher matcher = CHAR_VARCHAR_LENGTH_EXCEEDED.matcher(msg);
-    if (!matcher.find()) {
-      return null;
-    }
-    String limit = matcher.group(1);
-    if (!SparkVersionUtil.gteSpark35()) {
-      // Spark 3.4 has no EXCEED_LIMIT_LENGTH error class and throws this plain RuntimeException.
-      return new RuntimeException("Exceeds char/varchar type length limitation: " + limit, e);
-    }
-    // Builds the exception QueryExecutionErrors.exceedMaxLimit builds, with the Velox error as its
-    // cause. SparkRuntimeException's cause can only be set through its constructor.
-    return new SparkRuntimeException(
-        "EXCEED_LIMIT_LENGTH", new Map.Map1<>("limit", limit), e, new QueryContext[0], "");
-  }
-
-  /**
-   * Translates a Velox assert_not_null failure into the exception Spark throws for a null in a
-   * non-nullable field. Returns null if the message does not indicate one.
-   */
-  private static RuntimeException translateToNotNullAssertViolation(String msg, Exception e) {
-    // Spark 3.x throws a NullPointerException whose message names the field instead.
-    if (!SparkVersionUtil.gteSpark40() || !NOT_NULL_ASSERT_VIOLATED.matcher(msg).find()) {
-      return null;
-    }
-    // Builds the exception QueryExecutionErrors.notNullAssertViolation builds. Velox's message
-    // does not name the field, so the path is "\n\n", the value Spark uses when it has none.
-    return new SparkRuntimeException(
-        "NOT_NULL_ASSERT_VIOLATION",
-        new Map.Map1<>("walkedTypePath", "\n\n"),
-        e,
-        new QueryContext[0],
-        "");
-  }
-
   @Override
   protected RuntimeException translateException(Exception e) {
-    String msg = findFirstNonNullMessage(e);
-    if (msg != null) {
-      RuntimeException schemaEx = translateToSchemaException(msg);
-      if (schemaEx != null) {
-        schemaEx.initCause(e);
-        return schemaEx;
-      }
-      RuntimeException lengthEx = translateToCharVarcharLengthException(msg, e);
-      if (lengthEx != null) {
-        return lengthEx;
-      }
-      RuntimeException notNullEx = translateToNotNullAssertViolation(msg, e);
-      if (notNullEx != null) {
-        return notNullEx;
-      }
+    // A Spark exception whose cause is a native error was translated by a nested iterator, such as
+    // the input of a shuffle, so it is returned as-is rather than nested in a GlutenException. Any
+    // other Spark exception, such as one thrown by a Java input callback, is wrapped below.
+    if (e instanceof SparkThrowable
+        && e instanceof RuntimeException
+        && e.getCause() instanceof GlutenException) {
+      return (RuntimeException) e;
+    }
+    RuntimeException translated = NativeErrorTranslator.translate(e);
+    if (translated == null) {
+      translated = BackendsApiManager.getIteratorApiInstance().translateNativeError(e);
+    }
+    if (translated != null) {
+      return translated;
     }
     // A GlutenException raised by native/nested code is already translated; return it
     // as-is rather than nesting it in another GlutenException. Keep this after every more
@@ -223,17 +159,6 @@ public class ColumnarBatchOutIterator extends ClosableIterator<ColumnarBatch>
       return (GlutenException) e;
     }
     return new GlutenException(e);
-  }
-
-  private static String findFirstNonNullMessage(Throwable t) {
-    while (t != null) {
-      String msg = t.getMessage();
-      if (msg != null) {
-        return msg;
-      }
-      t = t.getCause();
-    }
-    return null;
   }
 
   @Override

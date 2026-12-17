@@ -21,9 +21,12 @@
 #include <vector>
 
 #include "operators/functions/RegistrationAllFunctions.h"
+#include "operators/functions/RowConstructorWithNull.h"
 #include "substrait/SubstraitToVeloxPlanValidator.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
+#include "velox/expression/SignatureBinder.h"
+#include "velox/expression/SpecialFormRegistry.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
@@ -110,6 +113,47 @@ class SparkFunctionTest : public SparkFunctionBaseTest {
   }
 };
 
+TEST_F(SparkFunctionTest, rowConstructorWithNullSignatures) {
+  for (const auto* name :
+       {gluten::RowConstructorWithNullCallToSpecialForm::kRowConstructorWithNull,
+        gluten::RowConstructorWithNullCallToSpecialForm::kRowConstructorWithAllNull}) {
+    SCOPED_TRACE(name);
+    const auto* specialForm = exec::specialFormRegistry().getSpecialForm(name);
+    ASSERT_NE(specialForm, nullptr);
+    const auto signatures = specialForm->signatures();
+    EXPECT_FALSE(signatures.complete);
+    ASSERT_EQ(signatures.signatures.size(), 1);
+    for (const auto& type : std::vector<TypePtr>{BIGINT(), VARCHAR()}) {
+      const std::vector<TypePtr> argumentTypes{type};
+      exec::SignatureBinder binder(*signatures.signatures.front(), argumentTypes, TypeCoercer::defaults());
+      ASSERT_TRUE(binder.tryBind());
+      const auto returnType = binder.tryResolveReturnType();
+      ASSERT_NE(returnType, nullptr);
+      EXPECT_TRUE(returnType->equivalent(*ROW({type})));
+    }
+  }
+}
+
+TEST_F(SparkFunctionTest, rowConstructorWithNull) {
+  const auto input = makeRowVector(
+      {makeNullableFlatVector<int64_t>({1, std::nullopt, 3, std::nullopt}),
+       makeNullableFlatVector<std::string>({"a", "b", std::nullopt, std::nullopt})});
+  for (const auto* name :
+       {gluten::RowConstructorWithNullCallToSpecialForm::kRowConstructorWithNull,
+        gluten::RowConstructorWithNullCallToSpecialForm::kRowConstructorWithAllNull}) {
+    SCOPED_TRACE(name);
+    const auto result = evaluate<RowVector>(fmt::format("{}(c0, c1)", name), input);
+    const auto expected = makeRowVector({"c1", "c2"}, input->children());
+    expected->setNull(3, true);
+    if (std::string(name) == gluten::RowConstructorWithNullCallToSpecialForm::kRowConstructorWithNull) {
+      expected->setNull(1, true);
+      expected->setNull(2, true);
+    }
+    EXPECT_EQ(result->type()->asRow().names(), expected->type()->asRow().names());
+    test::assertEqualVectors(expected, result);
+  }
+}
+
 TEST_F(SparkFunctionTest, round) {
   runRoundTest<float>(testRoundFloatData<float>());
   runRoundTest<double>(testRoundFloatData<double>());
@@ -179,6 +223,115 @@ TEST_F(SparkFunctionTest, decimalRoundScaleValidation) {
     SCOPED_TRACE(scale);
     EXPECT_FALSE(validate(scale, false));
   }
+}
+
+TEST_F(SparkFunctionTest, integralRoundUsesSessionAnsi) {
+  const auto input = makeRowVector({makeNullableFlatVector<int8_t>({127, -128, 25, -25, std::nullopt})});
+  for (const auto ansi : {false, true}) {
+    queryCtx_->testingOverrideConfigUnsafe({{sparkAnsiEnabledConfigKey(), ansi ? "true" : "false"}});
+    const auto expression = "round(c0, cast(-1 as integer))";
+    if (ansi) {
+      VELOX_ASSERT_USER_THROW(evaluate(expression, input), "overflow");
+      facebook::velox::test::assertEqualVectors(
+          makeNullableFlatVector<int8_t>({std::nullopt, std::nullopt, 30, -30, std::nullopt}),
+          evaluate("try(round(c0, cast(-1 as integer)))", input));
+    } else {
+      facebook::velox::test::assertEqualVectors(
+          makeNullableFlatVector<int8_t>({-126, 126, 30, -30, std::nullopt}), evaluate(expression, input));
+    }
+  }
+}
+
+TEST_F(SparkFunctionTest, integralRoundNullScaleSkipsChild) {
+  queryCtx_->testingOverrideConfigUnsafe({{sparkAnsiEnabledConfigKey(), "true"}});
+  const auto input = makeRowVector({makeNullableFlatVector<int8_t>({127, -128, 25, std::nullopt})});
+  facebook::velox::test::assertEqualVectors(
+      makeNullableFlatVector<int8_t>({std::nullopt, std::nullopt, std::nullopt, std::nullopt}),
+      evaluate("round(round(c0, cast(-1 as integer)), cast(null as integer))", input));
+}
+
+TEST_F(SparkFunctionTest, integralRoundScaleValidation) {
+  const auto validate = [&](std::optional<int32_t> scale, bool castInput) {
+    ::substrait::Expression expression;
+    auto* function = expression.mutable_scalar_function();
+    function->set_function_reference(1);
+    auto* value = function->add_arguments()->mutable_value();
+    if (castInput) {
+      auto* cast = value->mutable_cast();
+      cast->mutable_type()->mutable_i8()->set_nullability(::substrait::Type_Nullability_NULLABILITY_NULLABLE);
+      value = cast->mutable_input();
+    }
+    value->mutable_selection()->mutable_direct_reference()->mutable_struct_field()->set_field(0);
+    auto* literal = function->add_arguments()->mutable_value()->mutable_literal();
+    if (scale.has_value()) {
+      literal->set_i32(scale.value());
+    } else {
+      literal->mutable_null()->mutable_i32()->set_nullability(::substrait::Type_Nullability_NULLABILITY_NULLABLE);
+    }
+    function->mutable_output_type()->mutable_i8()->set_nullability(::substrait::Type_Nullability_NULLABILITY_NULLABLE);
+    gluten::SubstraitToVeloxPlanValidator validator(pool());
+    TypePtr inputType = TINYINT();
+    if (castInput) {
+      inputType = VARCHAR();
+    }
+    const auto supported = validator.validate(expression, ROW({"value"}, {inputType}), {{1, "round:opt_i8_i32"}});
+    return supported;
+  };
+
+  for (const auto scale : {0, 1, 400, 401, std::numeric_limits<int32_t>::max()}) {
+    SCOPED_TRACE(scale);
+    EXPECT_TRUE(validate(scale, false));
+  }
+  EXPECT_TRUE(validate(std::nullopt, false));
+  EXPECT_TRUE(validate(std::nullopt, true));
+  for (const auto scale : {std::numeric_limits<int32_t>::min(), -401, -400, -1}) {
+    SCOPED_TRACE(scale);
+    EXPECT_FALSE(validate(scale, false));
+  }
+
+  {
+    ::substrait::Expression expression;
+    auto* function = expression.mutable_scalar_function();
+    function->set_function_reference(1);
+    function->add_arguments()
+        ->mutable_value()
+        ->mutable_selection()
+        ->mutable_direct_reference()
+        ->mutable_struct_field()
+        ->set_field(0);
+    function->add_arguments()
+        ->mutable_value()
+        ->mutable_selection()
+        ->mutable_direct_reference()
+        ->mutable_struct_field()
+        ->set_field(1);
+    function->mutable_output_type()->mutable_i8()->set_nullability(::substrait::Type_Nullability_NULLABILITY_NULLABLE);
+    gluten::SubstraitToVeloxPlanValidator validator(pool());
+    EXPECT_FALSE(
+        validator.validate(expression, ROW({{"value", TINYINT()}, {"scale", INTEGER()}}), {{1, "round:opt_i8_i32"}}));
+    ASSERT_FALSE(validator.getValidateLog().empty());
+    EXPECT_NE(
+        validator.getValidateLog().back().find("Round scale must be a literal integer for native execution."),
+        std::string::npos);
+  }
+
+  const auto validateMissingValue = [&](std::optional<int32_t> scale) {
+    ::substrait::Expression expression;
+    auto* function = expression.mutable_scalar_function();
+    function->set_function_reference(1);
+    function->add_arguments();
+    auto* literal = function->add_arguments()->mutable_value()->mutable_literal();
+    if (scale.has_value()) {
+      literal->set_i32(scale.value());
+    } else {
+      literal->mutable_null()->mutable_i32()->set_nullability(::substrait::Type_Nullability_NULLABILITY_NULLABLE);
+    }
+    function->mutable_output_type()->mutable_i8()->set_nullability(::substrait::Type_Nullability_NULLABILITY_NULLABLE);
+    gluten::SubstraitToVeloxPlanValidator validator(pool());
+    return validator.validate(expression, ROW({"value"}, {TINYINT()}), {{1, "round:opt_i8_i32"}});
+  };
+  EXPECT_FALSE(validateMissingValue(std::nullopt));
+  EXPECT_FALSE(validateMissingValue(0));
 }
 
 TEST_F(SparkFunctionTest, expressionLevelAnsiCastIgnoresSessionAnsiOff) {
