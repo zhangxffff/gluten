@@ -159,10 +159,18 @@ class BoltCelebornColumnarShuffleWriter[K, V](
     dep.metrics("rssWriteTime").add(metrics.getTotalWriteTime)
     dep.metrics("rssPushTime").add(metrics.getTotalPushTime)
     partitionLengths = result.getPartitionLengthsList.asScala.toArray.map(l => l.toLong)
+    val rawPartitionLengths = result.getRawPartitionLengthsList.asScala.toArray.map(l => l.toLong)
     val startNs = System.nanoTime
     pushMergedDataToCeleborn()
     dep.metrics("rssCloseWaitTime").add(System.nanoTime() - startNs)
-    mapStatus = MapStatus(blockManager.shuffleServerId, partitionLengths, mapId)
+    mapStatus = MapStatus(
+      blockManager.shuffleServerId,
+      ColumnarShuffleWriter.mapStatusPartitionLengths(
+        partitionLengths,
+        rawPartitionLengths,
+        metrics.getUseCellShuffle > 0),
+      mapId
+    )
   }
 
   @throws[IOException]
@@ -225,7 +233,14 @@ class BoltCelebornColumnarShuffleWriter[K, V](
     partitionLengths = splitResult.getPartitionLengths
 
     pushMergedDataToCeleborn()
-    mapStatus = MapStatus(blockManager.shuffleServerId, partitionLengths, mapId)
+    mapStatus = MapStatus(
+      blockManager.shuffleServerId,
+      ColumnarShuffleWriter.mapStatusPartitionLengths(
+        partitionLengths,
+        splitResult.getRawPartitionLengths,
+        splitResult.getUseCellShuffle > 0),
+      mapId
+    )
 
   }
 

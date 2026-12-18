@@ -118,6 +118,9 @@ class BoltShuffleWriterWrapper : public ShuffleWriterBase {
     for (auto length : m.partitionLengths) {
       result.add_partitionlengths(length);
     }
+    for (auto length : m.rawPartitionLengths) {
+      result.add_rawpartitionlengths(length);
+    }
     auto metrics = result.mutable_metrics();
     metrics->set_input_row_number(m.totalInputRowNumber);
     metrics->set_input_batches(m.totalInputBatches);

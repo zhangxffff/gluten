@@ -97,4 +97,28 @@ TEST(BoltShuffleOptionsTest, checksUnsignedDictionaryProbeRange) {
   }
 }
 
+TEST(BoltShuffleOptionsTest, mapsShuffleWriterMetricsToResult) {
+  bytedance::bolt::shuffle::sparksql::ShuffleWriterMetrics metrics;
+  metrics.partitionLengths = {0, 128, 256};
+  metrics.rawPartitionLengths = {0, 900, 1200};
+  metrics.dataSize = 2100;
+  metrics.useCellShuffle = 1;
+  metrics.totalBytesWritten = 384;
+
+  const auto result = BoltShuffleWriterWrapper::getResultFromMetrics(metrics);
+  ASSERT_EQ(result.partitionlengths_size(), 3);
+  EXPECT_EQ(result.partitionlengths(0), 0);
+  EXPECT_EQ(result.partitionlengths(1), 128);
+  EXPECT_EQ(result.partitionlengths(2), 256);
+
+  ASSERT_EQ(result.rawpartitionlengths_size(), 3);
+  EXPECT_EQ(result.rawpartitionlengths(0), 0);
+  EXPECT_EQ(result.rawpartitionlengths(1), 900);
+  EXPECT_EQ(result.rawpartitionlengths(2), 1200);
+
+  EXPECT_EQ(result.metrics().data_size(), 2100);
+  EXPECT_EQ(result.metrics().use_cell_shuffle(), 1);
+  EXPECT_EQ(result.metrics().total_bytes_written(), 384);
+}
+
 } // namespace gluten

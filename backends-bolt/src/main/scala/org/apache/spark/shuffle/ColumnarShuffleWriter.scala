@@ -248,6 +248,7 @@ class ColumnarShuffleWriter[K, V](
     dep.metrics("useRowBased").add(metrics.getUseRowBased)
     dep.metrics("useCellShuffle").add(metrics.getUseCellShuffle)
     partitionLengths = result.getPartitionLengthsList.asScala.toArray.map(l => l.toLong)
+    val rawPartitionLengths = result.getRawPartitionLengthsList.asScala.toArray.map(l => l.toLong)
     try {
       shuffleBlockResolver.writeMetadataFileAndCommit(
         dep.shuffleId,
@@ -264,7 +265,14 @@ class ColumnarShuffleWriter[K, V](
     // almost 3 times than vanilla spark partitionLengths
     // This value is sensitive in rules such as AQE rule OptimizeSkewedJoin DynamicJoinSelection
     // May affect the final plan
-    mapStatus = MapStatus(blockManager.shuffleServerId, partitionLengths, mapId)
+    mapStatus = MapStatus(
+      blockManager.shuffleServerId,
+      ColumnarShuffleWriter.mapStatusPartitionLengths(
+        partitionLengths,
+        rawPartitionLengths,
+        metrics.getUseCellShuffle > 0),
+      mapId
+    )
   }
   @throws[IOException]
   private def internalWrite(records: Iterator[Product2[K, V]]): Unit = {
@@ -374,7 +382,14 @@ class ColumnarShuffleWriter[K, V](
     // almost 3 times than vanilla spark partitionLengths
     // This value is sensitive in rules such as AQE rule OptimizeSkewedJoin DynamicJoinSelection
     // May affect the final plan
-    mapStatus = MapStatus(blockManager.shuffleServerId, partitionLengths, mapId)
+    mapStatus = MapStatus(
+      blockManager.shuffleServerId,
+      ColumnarShuffleWriter.mapStatusPartitionLengths(
+        partitionLengths,
+        splitResult.getRawPartitionLengths,
+        splitResult.getUseCellShuffle > 0),
+      mapId
+    )
   }
 
   private def handleEmptyInput(): Unit = {
@@ -419,4 +434,42 @@ class ColumnarShuffleWriter[K, V](
 
   def getPartitionLengths: Array[Long] = partitionLengths
 
+}
+
+object ColumnarShuffleWriter {
+  // Cell shuffle stacks columnar encoding (bit-packing, FOR, dictionary) with
+  // block/stream compression, so on-disk partitionLengths can compress well
+  // beyond Bolt V2's typical ~3x ratio and cause Spark AQE
+  // CoalesceShufflePartitions to under-parallelize CPU-heavy downstream stages.
+  // Clamp only the sizes reported to MapStatus (never the .index file's actual
+  // partitionLengths) to at least ceil(rawPartitionLengths / 3) for non-empty
+  // Cell partitions.
+  private[apache] val CELL_MAP_STATUS_COMPRESSION_FLOOR_DIVISOR: Long = 3L
+
+  private[apache] def mapStatusPartitionLengths(
+      partitionLengths: Array[Long],
+      rawPartitionLengths: Array[Long],
+      useCellShuffle: Boolean): Array[Long] = {
+    if (
+      !useCellShuffle || rawPartitionLengths == null ||
+      rawPartitionLengths.length != partitionLengths.length
+    ) {
+      return partitionLengths
+    }
+    val k = CELL_MAP_STATUS_COMPRESSION_FLOOR_DIVISOR
+    val adjusted = new Array[Long](partitionLengths.length)
+    var i = 0
+    while (i < partitionLengths.length) {
+      val written = partitionLengths(i)
+      if (written <= 0L) {
+        adjusted(i) = written
+      } else {
+        val raw = rawPartitionLengths(i)
+        val floor = if (raw > 0L) (raw - 1L) / k + 1L else 0L
+        adjusted(i) = math.max(written, floor)
+      }
+      i += 1
+    }
+    adjusted
+  }
 }

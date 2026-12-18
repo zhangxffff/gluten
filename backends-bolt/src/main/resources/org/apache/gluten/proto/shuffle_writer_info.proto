@@ -103,4 +103,5 @@ message ShuffleWriterResult {
     int64 use_cell_shuffle = 25;
   }
   Metrics metrics = 2;
+  repeated int64 rawPartitionLengths = 3;
 }
