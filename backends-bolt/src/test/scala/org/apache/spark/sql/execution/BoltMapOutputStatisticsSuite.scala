@@ -19,13 +19,12 @@ package org.apache.spark.sql.execution
 import org.apache.gluten.config.BoltConfig
 import org.apache.gluten.execution.BoltWholeStageTransformerSuite
 
-import org.apache.spark.{FutureAction, SparkConf}
+import org.apache.spark.{FutureAction, MapOutputStatistics, SimpleFutureAction, SparkConf}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleWriteMetricsReporter}
 import org.apache.spark.sql.internal.SQLConf
 
-import scala.concurrent.{Await, CanAwait, ExecutionContext, Future, Promise}
+import scala.concurrent.Await
 import scala.concurrent.duration._
-import scala.util.{Success, Try}
 
 class BoltMapOutputStatisticsSuite extends BoltWholeStageTransformerSuite {
   override protected val resourcePath: String = "/tpch-data-parquet"
@@ -78,7 +77,10 @@ class BoltMapOutputStatisticsSuite extends BoltWholeStageTransformerSuite {
       }
       assert(exchanges.size == 1, df.queryExecution.executedPlan.toString)
       val exchange = exchanges.head
-      val stats = Await.result(exchange.mapOutputStatisticsFuture, 2.minutes)
+      val future = exchange.mapOutputStatisticsFuture
+      assert(future.isInstanceOf[SimpleFutureAction[_]])
+      assert(future.asInstanceOf[FutureAction[_]].jobIds.nonEmpty)
+      val stats = Await.result(future, 2.minutes)
       assert(stats != null)
       result = (stats.bytesByPartitionId.clone(), exchange.metrics("dataSize").value)
     }
@@ -192,51 +194,41 @@ class BoltMapOutputStatisticsSuite extends BoltWholeStageTransformerSuite {
     assert(clamped(1) == Long.MaxValue)
   }
 
-  test("MappedFutureAction preserves FutureAction cancellation and transforms result") {
-    val promise = Promise[Int]()
-    var cancelCalls = 0
-    val stubAction = new FutureAction[Int] {
-      override def cancel(): Unit = {
-        cancelCalls += 1
-      }
-      def cancel(reason: Option[String]): Unit = cancel()
-      override def isCancelled: Boolean = cancelCalls > 0
-      override def jobIds: Seq[Int] = Seq(42, 43)
-      override def isCompleted: Boolean = promise.future.isCompleted
-      override def value: Option[Try[Int]] = promise.future.value
-      override def onComplete[U](func: Try[Int] => U)(implicit executor: ExecutionContext): Unit =
-        promise.future.onComplete(func)
-      override def ready(atMost: Duration)(implicit permit: CanAwait): this.type = {
-        promise.future.ready(atMost)
-        this
-      }
-      override def result(atMost: Duration)(implicit permit: CanAwait): Int =
-        promise.future.result(atMost)
-      override def transform[S](f: Try[Int] => Try[S])(implicit
-          executor: ExecutionContext): Future[S] =
-        promise.future.transform(f)
-      override def transformWith[S](f: Try[Int] => Future[S])(implicit
-          executor: ExecutionContext): Future[S] =
-        promise.future.transformWith(f)
-    }
+  test("adjust returns immutable MapOutputStatistics and handles null or unscaled inputs") {
+    assert(
+      BoltMapOutputStatistics.adjust(
+        null,
+        Map("dataSize" -> metricWithValue(5000L)),
+        targetCompressionRatio = 3.0,
+        maxScaleFactor = 4.0) == null)
 
-    val wrapped = new BoltMapOutputStatistics.MappedFutureAction[Int, Int](stubAction, _ * 10)
-    assert(wrapped.isInstanceOf[FutureAction[_]])
-    assert(wrapped.jobIds == Seq(42, 43))
-    assert(!wrapped.isCancelled)
-    assert(!wrapped.isCompleted)
-    assert(wrapped.value.isEmpty)
+    val nullBytes = new MapOutputStatistics(shuffleId = 7, bytesByPartitionId = null)
+    assert(
+      BoltMapOutputStatistics.adjust(
+        nullBytes,
+        Map("dataSize" -> metricWithValue(5000L)),
+        targetCompressionRatio = 3.0,
+        maxScaleFactor = 4.0) eq nullBytes)
 
-    wrapped.cancel()
-    assert(wrapped.isCancelled)
-    assert(cancelCalls == 1)
-    wrapped.cancel(Some("aqe cancelled"))
-    assert(cancelCalls == 2)
+    val originalBytes = Array(0L, 100L, 200L)
+    val stats = new MapOutputStatistics(shuffleId = 11, bytesByPartitionId = originalBytes)
 
-    promise.success(7)
-    assert(wrapped.isCompleted)
-    assert(wrapped.value.contains(Success(70)))
-    assert(Await.result(wrapped, 5.seconds) == 70)
+    val unscaled = BoltMapOutputStatistics.adjust(
+      stats,
+      Map("dataSize" -> metricWithValue(900L)),
+      targetCompressionRatio = 3.0,
+      maxScaleFactor = 4.0)
+    assert(unscaled eq stats)
+
+    val scaled = BoltMapOutputStatistics.adjust(
+      stats,
+      Map("dataSize" -> metricWithValue(1800L)),
+      targetCompressionRatio = 3.0,
+      maxScaleFactor = 4.0)
+    assert(scaled ne stats)
+    assert(scaled.shuffleId == 11)
+    assert(stats.bytesByPartitionId.sameElements(Array(0L, 100L, 200L)))
+    assert(scaled.bytesByPartitionId.sameElements(Array(0L, 200L, 400L)))
   }
 
   for (preferCell <- Seq(true, false)) {

@@ -18,82 +18,55 @@ package org.apache.spark.sql.execution
 
 import org.apache.gluten.config.BoltConfig
 
-import org.apache.spark.{FutureAction, MapOutputStatistics}
+import org.apache.spark.{MapOutputStatistics, ShuffleDependency, SimpleFutureAction}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleWriteMetricsReporter}
 
-import scala.concurrent.{CanAwait, ExecutionContext, Future}
-import scala.concurrent.duration.Duration
-import scala.util.Try
+import scala.concurrent.Future
 
 object BoltMapOutputStatistics {
-  private val sameThreadExecutionContext: ExecutionContext =
-    ExecutionContext.fromExecutor((command: Runnable) => command.run())
-
-  final private[execution] class MappedFutureAction[T, U](underlying: FutureAction[T], f: T => U)
-    extends FutureAction[U] {
-    private val mapped: Future[U] = underlying.map(f)(sameThreadExecutionContext)
-
-    override def cancel(): Unit = underlying.cancel()
-
-    // Required by Spark 4.0+ FutureAction; omit `override` for Spark 3.x compatibility.
-    def cancel(reason: Option[String]): Unit = underlying.cancel()
-
-    override def isCancelled: Boolean = underlying.isCancelled
-
-    override def jobIds: Seq[Int] = underlying.jobIds
-
-    override def isCompleted: Boolean = mapped.isCompleted
-
-    override def value: Option[Try[U]] = mapped.value
-
-    override def onComplete[R](func: Try[U] => R)(implicit executor: ExecutionContext): Unit =
-      mapped.onComplete(func)
-
-    override def ready(atMost: Duration)(implicit permit: CanAwait): this.type = {
-      mapped.ready(atMost)
-      this
-    }
-
-    override def result(atMost: Duration)(implicit permit: CanAwait): U =
-      mapped.result(atMost)
-
-    override def transform[S](fn: Try[U] => Try[S])(implicit
-        executor: ExecutionContext): Future[S] =
-      mapped.transform(fn)
-
-    override def transformWith[S](
-        fn: Try[U] => Future[S])(implicit executor: ExecutionContext): Future[S] =
-      mapped.transformWith(fn)
-  }
 
   /**
-   * Wraps the shuffle map stage future so Spark AQE observes compression-calibrated
-   * MapOutputStatistics without mutating physical MapStatus or losing FutureAction cancellation.
+   * Submits a shuffle map stage via Spark's native SimpleFutureAction so AQE observes
+   * compression-calibrated MapOutputStatistics without mutating physical MapStatus or wrapping
+   * FutureAction.
    */
-  def postProcess[T](future: Future[T], metrics: Map[String, SQLMetric]): Future[T] = {
+  def submitMapStage[T](
+      dependency: ShuffleDependency[_, _, _],
+      metrics: Map[String, SQLMetric],
+      defaultSubmit: => Future[T]): Future[T] = {
     val conf = BoltConfig.get
     val targetCompressionRatio = conf.columnarShuffleAqeTargetCompressionRatio
     val maxScaleFactor = conf.columnarShuffleAqeMaxScaleFactor
     if (targetCompressionRatio <= 0.0 || maxScaleFactor <= 1.0) {
-      return future
+      return defaultSubmit
     }
-    future match {
-      case action: FutureAction[_] =>
-        new MappedFutureAction[T, T](
-          action.asInstanceOf[FutureAction[T]],
-          {
-            case stats: MapOutputStatistics if stats.bytesByPartitionId != null =>
-              val adjusted =
-                scale(stats.bytesByPartitionId, metrics, targetCompressionRatio, maxScaleFactor)
-              if (adjusted eq stats.bytesByPartitionId) {
-                stats.asInstanceOf[T]
-              } else {
-                new MapOutputStatistics(stats.shuffleId, adjusted).asInstanceOf[T]
-              }
-            case other => other
-          }
-        )
-      case other => other
+    val sc = dependency.rdd.sparkContext
+    sc.assertNotStopped()
+    val callSite = sc.getCallSite()
+    var result: MapOutputStatistics = null
+    val waiter = sc.dagScheduler.submitMapStage(
+      dependency,
+      (r: MapOutputStatistics) => {
+        result = adjust(r, metrics, targetCompressionRatio, maxScaleFactor)
+      },
+      callSite,
+      sc.localProperties.get)
+    new SimpleFutureAction[MapOutputStatistics](waiter, result).asInstanceOf[Future[T]]
+  }
+
+  private[execution] def adjust(
+      stats: MapOutputStatistics,
+      metrics: Map[String, SQLMetric],
+      targetCompressionRatio: Double,
+      maxScaleFactor: Double): MapOutputStatistics = {
+    if (stats == null || stats.bytesByPartitionId == null) {
+      return stats
+    }
+    val scaled = scale(stats.bytesByPartitionId, metrics, targetCompressionRatio, maxScaleFactor)
+    if (scaled eq stats.bytesByPartitionId) {
+      stats
+    } else {
+      new MapOutputStatistics(stats.shuffleId, scaled)
     }
   }
 
@@ -115,8 +88,7 @@ object BoltMapOutputStatistics {
       return bytesByPartitionId
     }
     val compressedSum = bytesByPartitionId.foldLeft(0L) {
-      (acc, b) =>
-        if (b <= 0L) acc else if (Long.MaxValue - acc < b) Long.MaxValue else acc + b
+      (acc, b) => if (b <= 0L) acc else if (Long.MaxValue - acc < b) Long.MaxValue else acc + b
     }
     if (compressedSum <= 0L) {
       return bytesByPartitionId

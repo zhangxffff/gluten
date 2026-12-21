@@ -503,15 +503,16 @@ trait SparkPlanExecApi {
       shuffleWriterType: ShuffleWriterType): Serializer
 
   /**
-   * Post-process the AQE MapOutputStatistics future returned by submitting a shuffle map stage.
+   * Submit a shuffle map stage for AQE.
    *
-   * Called on the driver thread so backends can capture session configuration safely while
-   * preserving FutureAction cancellation semantics. Backends that adjust partition sizes must not
-   * mutate the input array and must preserve 0L entries.
+   * Defaults to evaluating `defaultSubmit`. Backends that calibrate AQE MapOutputStatistics may
+   * override this to transform the completed statistics without mutating physical MapStatus or
+   * losing FutureAction cancellation semantics.
    */
-  def postProcessMapOutputStatistics[T](
-      future: Future[T],
-      metrics: Map[String, SQLMetric]): Future[T] = future
+  def submitShuffleMapStage[T](
+      dependency: ShuffleDependency[_, _, _],
+      metrics: Map[String, SQLMetric],
+      defaultSubmit: => Future[T]): Future[T] = defaultSubmit
 
   /** Create broadcast relation for BroadcastExchangeExec */
   def createBroadcastRelation(

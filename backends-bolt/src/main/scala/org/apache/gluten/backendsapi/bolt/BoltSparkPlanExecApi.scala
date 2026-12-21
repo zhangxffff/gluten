@@ -1327,8 +1327,9 @@ class BoltSparkPlanExecApi extends SparkPlanExecApi {
     }
   }
 
-  override def postProcessMapOutputStatistics[T](
-      future: Future[T],
-      metrics: Map[String, SQLMetric]): Future[T] =
-    BoltMapOutputStatistics.postProcess(future, metrics)
+  override def submitShuffleMapStage[T](
+      dependency: ShuffleDependency[_, _, _],
+      metrics: Map[String, SQLMetric],
+      defaultSubmit: => Future[T]): Future[T] =
+    BoltMapOutputStatistics.submitMapStage(dependency, metrics, defaultSubmit)
 }
