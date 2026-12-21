@@ -16,7 +16,6 @@
  */
 package org.apache.spark.sql.execution
 
-import org.apache.gluten.backendsapi.bolt.BoltSparkPlanExecApi
 import org.apache.gluten.config.BoltConfig
 import org.apache.gluten.execution.BoltWholeStageTransformerSuite
 
@@ -117,7 +116,7 @@ class BoltMapOutputStatisticsSuite extends BoltWholeStageTransformerSuite {
     val original = Array(0L, 100L, 250L, 0L, 150L)
 
     // Ratio <= targetCompressionRatio returns the exact input array untouched.
-    val lowRatio = BoltSparkPlanExecApi.scaleMapOutputStatistics(
+    val lowRatio = BoltMapOutputStatistics.scale(
       original,
       Map("dataSize" -> metricWithValue(1500L)),
       targetCompressionRatio = 3.0,
@@ -125,7 +124,7 @@ class BoltMapOutputStatisticsSuite extends BoltWholeStageTransformerSuite {
     assert(lowRatio eq original)
 
     // Ratio = 6.0 with target = 3.0 -> scale = 2.0, new array allocated, 0L preserved.
-    val scaled2x = BoltSparkPlanExecApi.scaleMapOutputStatistics(
+    val scaled2x = BoltMapOutputStatistics.scale(
       original,
       Map("dataSize" -> metricWithValue(3000L)),
       targetCompressionRatio = 3.0,
@@ -135,7 +134,7 @@ class BoltMapOutputStatisticsSuite extends BoltWholeStageTransformerSuite {
     assert(scaled2x.sameElements(Array(0L, 200L, 500L, 0L, 300L)))
 
     // Extreme compression ratio is capped by maxScaleFactor.
-    val capped = BoltSparkPlanExecApi.scaleMapOutputStatistics(
+    val capped = BoltMapOutputStatistics.scale(
       original,
       Map("dataSize" -> metricWithValue(1000000L)),
       targetCompressionRatio = 3.0,
@@ -144,7 +143,7 @@ class BoltMapOutputStatisticsSuite extends BoltWholeStageTransformerSuite {
 
     // Stage retry double-counting guard: dataSize and SHUFFLE_BYTES_WRITTEN both doubled,
     // while deduplicated compressedSum stayed 500 -> effective ratio remains 3.0 (no scaling).
-    val retryGuarded = BoltSparkPlanExecApi.scaleMapOutputStatistics(
+    val retryGuarded = BoltMapOutputStatistics.scale(
       original,
       Map(
         "dataSize" -> metricWithValue(3000L),
@@ -157,26 +156,26 @@ class BoltMapOutputStatisticsSuite extends BoltWholeStageTransformerSuite {
 
     // Disabled thresholds, missing dataSize, empty/all-zero inputs return input unchanged.
     assert(
-      BoltSparkPlanExecApi.scaleMapOutputStatistics(
+      BoltMapOutputStatistics.scale(
         original,
         Map("dataSize" -> metricWithValue(5000L)),
         targetCompressionRatio = 0.0,
         maxScaleFactor = 4.0) eq original)
     assert(
-      BoltSparkPlanExecApi.scaleMapOutputStatistics(
+      BoltMapOutputStatistics.scale(
         original,
         Map("dataSize" -> metricWithValue(5000L)),
         targetCompressionRatio = 3.0,
         maxScaleFactor = 1.0) eq original)
     assert(
-      BoltSparkPlanExecApi.scaleMapOutputStatistics(
+      BoltMapOutputStatistics.scale(
         original,
         Map.empty,
         targetCompressionRatio = 3.0,
         maxScaleFactor = 4.0) eq original)
     val allZero = Array(0L, 0L)
     assert(
-      BoltSparkPlanExecApi.scaleMapOutputStatistics(
+      BoltMapOutputStatistics.scale(
         allZero,
         Map("dataSize" -> metricWithValue(5000L)),
         targetCompressionRatio = 3.0,
@@ -184,7 +183,7 @@ class BoltMapOutputStatisticsSuite extends BoltWholeStageTransformerSuite {
 
     // Overflow clamping to Long.MaxValue.
     val nearMax = Array(0L, Long.MaxValue / 2 + 100L)
-    val clamped = BoltSparkPlanExecApi.scaleMapOutputStatistics(
+    val clamped = BoltMapOutputStatistics.scale(
       nearMax,
       Map("dataSize" -> metricWithValue(Long.MaxValue)),
       targetCompressionRatio = 0.5,
@@ -221,7 +220,7 @@ class BoltMapOutputStatisticsSuite extends BoltWholeStageTransformerSuite {
         promise.future.transformWith(f)
     }
 
-    val wrapped = new BoltSparkPlanExecApi.MappedFutureAction[Int, Int](stubAction, _ * 10)
+    val wrapped = new BoltMapOutputStatistics.MappedFutureAction[Int, Int](stubAction, _ * 10)
     assert(wrapped.isInstanceOf[FutureAction[_]])
     assert(wrapped.jobIds == Seq(42, 43))
     assert(!wrapped.isCancelled)

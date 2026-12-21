@@ -24,7 +24,7 @@ import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.gluten.substrait.SubstraitContext
 import org.apache.gluten.substrait.expression.WindowFunctionNode
 
-import org.apache.spark.{FutureAction, ShuffleDependency}
+import org.apache.spark.ShuffleDependency
 import org.apache.spark.rdd.RDD
 import org.apache.spark.serializer.Serializer
 import org.apache.spark.shuffle.{GenShuffleReaderParameters, GenShuffleWriterParameters, GlutenShuffleReaderWrapper, GlutenShuffleWriterWrapper}
@@ -509,11 +509,9 @@ trait SparkPlanExecApi {
    * preserving FutureAction cancellation semantics. Backends that adjust partition sizes must not
    * mutate the input array and must preserve 0L entries.
    */
-  def postProcessMapOutputStatisticsFuture[T](
-      future: FutureAction[T],
-      metrics: Map[String, SQLMetric])(
-      extract: T => Array[Long],
-      rebuild: (T, Array[Long]) => T): Future[T] = future
+  def postProcessMapOutputStatistics[T](
+      future: Future[T],
+      metrics: Map[String, SQLMetric]): Future[T] = future
 
   /** Create broadcast relation for BroadcastExchangeExec */
   def createBroadcastRelation(
