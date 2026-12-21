@@ -24,7 +24,7 @@ import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.gluten.substrait.SubstraitContext
 import org.apache.gluten.substrait.expression.WindowFunctionNode
 
-import org.apache.spark.ShuffleDependency
+import org.apache.spark.{FutureAction, ShuffleDependency}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.serializer.Serializer
 import org.apache.spark.shuffle.{GenShuffleReaderParameters, GenShuffleWriterParameters, GlutenShuffleReaderWrapper, GlutenShuffleWriterWrapper}
@@ -50,6 +50,8 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 
 import java.io.{ObjectInputStream, ObjectOutputStream}
 import java.util.{List => JList}
+
+import scala.concurrent.Future
 
 trait SparkPlanExecApi {
 
@@ -501,14 +503,17 @@ trait SparkPlanExecApi {
       shuffleWriterType: ShuffleWriterType): Serializer
 
   /**
-   * Return an optional post-processor for AQE MapOutputStatistics partition byte sizes.
+   * Post-process the AQE MapOutputStatistics future returned by submitting a shuffle map stage.
    *
-   * Called on the driver thread when submitting the shuffle map stage so backends can capture
-   * session configuration safely before the stage completes. Implementations must not mutate the
-   * input array and must preserve 0L entries.
+   * Called on the driver thread so backends can capture session configuration safely while
+   * preserving FutureAction cancellation semantics. Backends that adjust partition sizes must not
+   * mutate the input array and must preserve 0L entries.
    */
-  def mapOutputStatisticsPostProcessor(
-      metrics: Map[String, SQLMetric]): Option[Array[Long] => Array[Long]] = None
+  def postProcessMapOutputStatisticsFuture[T](
+      future: FutureAction[T],
+      metrics: Map[String, SQLMetric])(
+      extract: T => Array[Long],
+      rebuild: (T, Array[Long]) => T): Future[T] = future
 
   /** Create broadcast relation for BroadcastExchangeExec */
   def createBroadcastRelation(

@@ -73,7 +73,7 @@ class BoltMapOutputStatisticsSuite extends BoltWholeStageTransformerSuite {
           "cast(id % 4 as long) as v"
         )
         .repartition(6, org.apache.spark.sql.functions.col("k"))
-      assert(df.count() == 20000L)
+      assert(df.collect().length == 20000)
       val exchanges = collect(df.queryExecution.executedPlan) {
         case e: ColumnarShuffleExchangeExec => e
       }
@@ -221,7 +221,7 @@ class BoltMapOutputStatisticsSuite extends BoltWholeStageTransformerSuite {
         promise.future.transformWith(f)
     }
 
-    val wrapped = new ColumnarShuffleExchangeExec.MappedFutureAction[Int, Int](stubAction, _ * 10)
+    val wrapped = new BoltSparkPlanExecApi.MappedFutureAction[Int, Int](stubAction, _ * 10)
     assert(wrapped.isInstanceOf[FutureAction[_]])
     assert(wrapped.jobIds == Seq(42, 43))
     assert(!wrapped.isCancelled)

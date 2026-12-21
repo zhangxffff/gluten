@@ -29,7 +29,7 @@ import org.apache.gluten.substrait.SubstraitContext
 import org.apache.gluten.substrait.expression.{ExpressionBuilder, ExpressionNode, WindowFunctionNode}
 import org.apache.gluten.vectorized.{ColumnarBatchSerializer, ColumnarBatchSerializeResult}
 
-import org.apache.spark.{ShuffleDependency, SparkEnv, SparkException}
+import org.apache.spark.{FutureAction, ShuffleDependency, SparkEnv, SparkException}
 import org.apache.spark.api.python.{ColumnarArrowEvalPythonExec, PullOutArrowEvalPythonPreProjectHelper}
 import org.apache.spark.memory.SparkMemoryUtil
 import org.apache.spark.rdd.RDD
@@ -66,6 +66,9 @@ import org.apache.commons.lang3.ClassUtils
 import java.util.{ArrayList => JArrayList, List => JList, Locale}
 
 import scala.collection.JavaConverters._
+import scala.concurrent.{CanAwait, ExecutionContext, Future}
+import scala.concurrent.duration.Duration
+import scala.util.Try
 
 class BoltSparkPlanExecApi extends SparkPlanExecApi {
 
@@ -1326,26 +1329,81 @@ class BoltSparkPlanExecApi extends SparkPlanExecApi {
     }
   }
 
-  override def mapOutputStatisticsPostProcessor(
-      metrics: Map[String, SQLMetric]): Option[Array[Long] => Array[Long]] = {
+  override def postProcessMapOutputStatisticsFuture[T](
+      future: FutureAction[T],
+      metrics: Map[String, SQLMetric])(
+      extract: T => Array[Long],
+      rebuild: (T, Array[Long]) => T): Future[T] = {
     val conf = BoltConfig.get
     val targetCompressionRatio = conf.columnarShuffleAqeTargetCompressionRatio
     val maxScaleFactor = conf.columnarShuffleAqeMaxScaleFactor
     if (targetCompressionRatio <= 0.0 || maxScaleFactor <= 1.0) {
-      None
+      future
     } else {
-      Some(
-        bytesByPartitionId =>
-          BoltSparkPlanExecApi.scaleMapOutputStatistics(
-            bytesByPartitionId,
-            metrics,
-            targetCompressionRatio,
-            maxScaleFactor))
+      new BoltSparkPlanExecApi.MappedFutureAction[T, T](
+        future,
+        stats => {
+          val rawBytes = extract(stats)
+          if (rawBytes == null) {
+            stats
+          } else {
+            val adjusted = BoltSparkPlanExecApi.scaleMapOutputStatistics(
+              rawBytes,
+              metrics,
+              targetCompressionRatio,
+              maxScaleFactor)
+            if (adjusted eq rawBytes) {
+              stats
+            } else {
+              rebuild(stats, adjusted)
+            }
+          }
+        }
+      )
     }
   }
 }
 
 object BoltSparkPlanExecApi {
+  private val sameThreadExecutionContext: ExecutionContext =
+    ExecutionContext.fromExecutor((command: Runnable) => command.run())
+
+  final class MappedFutureAction[T, U](underlying: FutureAction[T], f: T => U)
+    extends FutureAction[U] {
+    private val mapped: Future[U] = underlying.map(f)(sameThreadExecutionContext)
+
+    override def cancel(): Unit = underlying.cancel()
+
+    // Required by Spark 4.0+ FutureAction; omit `override` for Spark 3.x compatibility.
+    def cancel(reason: Option[String]): Unit = underlying.cancel()
+
+    override def isCancelled: Boolean = underlying.isCancelled
+
+    override def jobIds: Seq[Int] = underlying.jobIds
+
+    override def isCompleted: Boolean = mapped.isCompleted
+
+    override def value: Option[Try[U]] = mapped.value
+
+    override def onComplete[R](func: Try[U] => R)(implicit executor: ExecutionContext): Unit =
+      mapped.onComplete(func)
+
+    override def ready(atMost: Duration)(implicit permit: CanAwait): this.type = {
+      mapped.ready(atMost)
+      this
+    }
+
+    override def result(atMost: Duration)(implicit permit: CanAwait): U =
+      mapped.result(atMost)
+
+    override def transform[S](fn: Try[U] => Try[S])(implicit
+        executor: ExecutionContext): Future[S] =
+      mapped.transform(fn)
+
+    override def transformWith[S](
+        fn: Try[U] => Future[S])(implicit executor: ExecutionContext): Future[S] =
+      mapped.transformWith(fn)
+  }
 
   /**
    * Scales AQE MapOutputStatistics partition sizes when a Bolt shuffle stage achieves a higher
