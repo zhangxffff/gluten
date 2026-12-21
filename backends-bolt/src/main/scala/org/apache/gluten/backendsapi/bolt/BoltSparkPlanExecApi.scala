@@ -48,7 +48,7 @@ import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.datasources.FileFormat
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.joins.BuildSideRelation
-import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleWriteMetricsReporter}
 import org.apache.spark.sql.execution.python.ArrowEvalPythonExec
 import org.apache.spark.sql.execution.unsafe.UnsafeColumnarBuildSideRelation
 import org.apache.spark.sql.execution.utils.ExecUtil
@@ -1324,5 +1324,91 @@ class BoltSparkPlanExecApi extends SparkPlanExecApi {
                 wExpression.windowFunction)
         }
     }
+  }
+
+  override def mapOutputStatisticsPostProcessor(
+      metrics: Map[String, SQLMetric]): Option[Array[Long] => Array[Long]] = {
+    val conf = BoltConfig.get
+    val targetCompressionRatio = conf.columnarShuffleAqeTargetCompressionRatio
+    val maxScaleFactor = conf.columnarShuffleAqeMaxScaleFactor
+    if (targetCompressionRatio <= 0.0 || maxScaleFactor <= 1.0) {
+      None
+    } else {
+      Some(
+        bytesByPartitionId =>
+          BoltSparkPlanExecApi.scaleMapOutputStatistics(
+            bytesByPartitionId,
+            metrics,
+            targetCompressionRatio,
+            maxScaleFactor))
+    }
+  }
+}
+
+object BoltSparkPlanExecApi {
+
+  /**
+   * Scales AQE MapOutputStatistics partition sizes when a Bolt shuffle stage achieves a higher
+   * effective compression ratio than Spark AQE assumes, preventing over-coalescing without mutating
+   * physical MapStatus or underlying shuffle I/O metrics.
+   *
+   * Returns `bytesByPartitionId` unchanged when no scaling applies; otherwise allocates a new array
+   * while strictly preserving 0L entries.
+   */
+  def scaleMapOutputStatistics(
+      bytesByPartitionId: Array[Long],
+      metrics: Map[String, SQLMetric],
+      targetCompressionRatio: Double,
+      maxScaleFactor: Double): Array[Long] = {
+    if (targetCompressionRatio <= 0.0 || maxScaleFactor <= 1.0 || bytesByPartitionId.isEmpty) {
+      return bytesByPartitionId
+    }
+    val dataSize = metrics.get("dataSize").map(_.value).getOrElse(0L)
+    if (dataSize <= 0L) {
+      return bytesByPartitionId
+    }
+    var compressedSum = 0L
+    var i = 0
+    while (i < bytesByPartitionId.length) {
+      val bytes = bytesByPartitionId(i)
+      if (bytes > 0L) {
+        compressedSum =
+          if (Long.MaxValue - compressedSum < bytes) Long.MaxValue else compressedSum + bytes
+      }
+      i += 1
+    }
+    if (compressedSum <= 0L) {
+      return bytesByPartitionId
+    }
+    // Use the larger of deduplicated MapOutputStatistics bytes and cumulative shuffle bytes
+    // written so partial stage retries do not inflate the ratio via double-counted dataSize.
+    val bytesWritten =
+      metrics.get(SQLShuffleWriteMetricsReporter.SHUFFLE_BYTES_WRITTEN).map(_.value).getOrElse(0L)
+    val effectiveCompressedBytes = math.max(compressedSum, bytesWritten)
+    val ratio = dataSize.toDouble / effectiveCompressedBytes.toDouble
+    if (ratio <= targetCompressionRatio) {
+      return bytesByPartitionId
+    }
+    val scale = math.min(ratio / targetCompressionRatio, maxScaleFactor)
+    if (scale <= 1.0) {
+      return bytesByPartitionId
+    }
+    val scaled = new Array[Long](bytesByPartitionId.length)
+    i = 0
+    while (i < bytesByPartitionId.length) {
+      val bytes = bytesByPartitionId(i)
+      scaled(i) = if (bytes <= 0L) {
+        bytes
+      } else {
+        val scaledDouble = bytes.toDouble * scale
+        if (scaledDouble >= Long.MaxValue.toDouble) {
+          Long.MaxValue
+        } else {
+          math.max(1L, math.round(scaledDouble))
+        }
+      }
+      i += 1
+    }
+    scaled
   }
 }

@@ -274,6 +274,15 @@ abstract class BoltSpark4TestSettings extends BackendTestSettings {
   enableSuite[org.apache.spark.sql.execution.GlutenBroadcastExchangeSuite]
   enableSuite[org.apache.spark.sql.execution.GlutenCoGroupedIteratorSuite]
   enableSuite[org.apache.spark.sql.execution.GlutenCoalesceShufflePartitionsSuite]
+    .excludeByPrefix("determining the number of reducers")
+    // These Gluten variants calibrate advisoryPartitionSizeInBytes to non-Cell shuffle sizes;
+    // Cell Shuffle reducer-coalescing coverage lives in BoltCellShuffleSuite.
+    .excludeByPrefix(
+      "Gluten - determining the number of reducers: aggregate operator",
+      "Gluten - determining the number of reducers: join operator",
+      "Gluten - determining the number of reducers: complex query 1",
+      "Gluten - determining the number of reducers: complex query 2"
+    )
   enableSuite[org.apache.spark.sql.execution.GlutenColumnarRulesSuite]
   enableSuite[org.apache.spark.sql.execution.GlutenDataSourceScanExecRedactionSuite]
   enableSuite[org.apache.spark.sql.execution.GlutenDataSourceV2ScanExecRedactionSuite]

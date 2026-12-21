@@ -22,6 +22,7 @@ import org.apache.spark.SparkConf
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
 import org.apache.spark.sql.execution.ColumnarShuffleExchangeExec
+import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -169,5 +170,150 @@ class BoltCellShuffleSuite extends BoltWholeStageTransformerSuite {
         }
       }
     }
+  }
+
+  private val numCoalesceInputPartitions: Int = 10
+
+  private def checkCoalescedCellShuffle(
+      advisoryPartitionSizeInBytes: Int,
+      minNumPostShufflePartitions: Option[Int],
+      expectedCoalescedReads: Int,
+      expectedPostShufflePartitions: Int)(buildQuery: => (DataFrame, DataFrame)): Unit = {
+    withSQLConf(
+      SQLConf.SHUFFLE_PARTITIONS.key -> "5",
+      SQLConf.COALESCE_PARTITIONS_INITIAL_PARTITION_NUM.key -> "5",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+      SQLConf.FETCH_SHUFFLE_BLOCKS_IN_BATCH.key -> "true",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> advisoryPartitionSizeInBytes.toString,
+      SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "true",
+      SQLConf.COALESCE_PARTITIONS_MIN_PARTITION_NUM.key ->
+        minNumPostShufflePartitions.getOrElse(1).toString
+    ) {
+      val (df, expected) = buildQuery
+      checkCellResult(df, expected.collect().toSeq)
+      val finalPlan = stripAQEPlan(df.queryExecution.executedPlan)
+      val shuffleReads = finalPlan.collect {
+        case r: AQEShuffleReadExec if r.hasCoalescedPartition => r
+      }
+      minNumPostShufflePartitions match {
+        case Some(_) =>
+          assert(shuffleReads.isEmpty, finalPlan.toString)
+        case None =>
+          assert(shuffleReads.length == expectedCoalescedReads, finalPlan.toString)
+          shuffleReads.foreach {
+            read =>
+              assert(
+                read.outputPartitioning.numPartitions == expectedPostShufflePartitions,
+                finalPlan.toString)
+          }
+      }
+    }
+  }
+
+  Seq(Some(5), None).foreach {
+    minNumPostShufflePartitions =>
+      val testNameNote = minNumPostShufflePartitions match {
+        case Some(numPartitions) => s" (minNumPostShufflePartitions: $numPartitions)"
+        case None => ""
+      }
+
+      test(s"AQE coalescing reducers with Cell shuffle: aggregate operator$testNameNote") {
+        // Cell shuffle partition sizes are ~600 B each (5 partitions); advisory 1500 B merges into
+        // 3 partitions ([0,1], [2,3], [4]).
+        checkCoalescedCellShuffle(
+          advisoryPartitionSizeInBytes = 1500,
+          minNumPostShufflePartitions = minNumPostShufflePartitions,
+          expectedCoalescedReads = 1,
+          expectedPostShufflePartitions = 3
+        ) {
+          val df = spark
+            .range(0, 1000, 1, numCoalesceInputPartitions)
+            .selectExpr("id % 20 as key", "id as value")
+            .groupBy("key")
+            .count()
+          val expected = spark.range(0, 20).selectExpr("id", "50 as cnt")
+          (df, expected)
+        }
+      }
+
+      test(s"AQE coalescing reducers with Cell shuffle: join operator$testNameNote") {
+        // Combined Cell shuffle partition sizes are ~1730-1940 B each; advisory 6000 B merges into
+        // 2 partitions ([0,1,2], [3,4]).
+        checkCoalescedCellShuffle(
+          advisoryPartitionSizeInBytes = 6000,
+          minNumPostShufflePartitions = minNumPostShufflePartitions,
+          expectedCoalescedReads = 2,
+          expectedPostShufflePartitions = 2
+        ) {
+          val df1 = spark
+            .range(0, 1000, 1, numCoalesceInputPartitions)
+            .selectExpr("id % 500 as key1", "id as value1")
+          val df2 = spark
+            .range(0, 1000, 1, numCoalesceInputPartitions)
+            .selectExpr("id % 500 as key2", "id as value2")
+          val join = df1.join(df2, col("key1") === col("key2")).select(col("key1"), col("value2"))
+          val expected = spark
+            .range(0, 1000)
+            .selectExpr("id % 500 as key", "id as value")
+            .union(spark.range(0, 1000).selectExpr("id % 500 as key", "id as value"))
+          (join, expected)
+        }
+      }
+
+      test(s"AQE coalescing reducers with Cell shuffle: complex query 1$testNameNote") {
+        // Combined Cell shuffle partition sizes are ~1515-1650 B each; advisory 5500 B merges into
+        // 2 partitions ([0,1,2], [3,4]).
+        checkCoalescedCellShuffle(
+          advisoryPartitionSizeInBytes = 5500,
+          minNumPostShufflePartitions = minNumPostShufflePartitions,
+          expectedCoalescedReads = 2,
+          expectedPostShufflePartitions = 2
+        ) {
+          val df1 = spark
+            .range(0, 1000, 1, numCoalesceInputPartitions)
+            .selectExpr("id % 500 as key1", "id as value1")
+            .groupBy("key1")
+            .count()
+            .toDF("key1", "cnt1")
+          val df2 = spark
+            .range(0, 1000, 1, numCoalesceInputPartitions)
+            .selectExpr("id % 500 as key2", "id as value2")
+            .groupBy("key2")
+            .count()
+            .toDF("key2", "cnt2")
+          val join = df1.join(df2, col("key1") === col("key2")).select(col("key1"), col("cnt2"))
+          val expected = spark.range(0, 500).selectExpr("id", "2 as cnt")
+          (join, expected)
+        }
+      }
+
+      test(s"AQE coalescing reducers with Cell shuffle: complex query 2$testNameNote") {
+        // Combined Cell shuffle partition sizes are ~1880-2085 B each; advisory 4500 B merges into
+        // 3 partitions ([0,1], [2,3], [4]).
+        checkCoalescedCellShuffle(
+          advisoryPartitionSizeInBytes = 4500,
+          minNumPostShufflePartitions = minNumPostShufflePartitions,
+          expectedCoalescedReads = 2,
+          expectedPostShufflePartitions = 3
+        ) {
+          val df1 = spark
+            .range(0, 1000, 1, numCoalesceInputPartitions)
+            .selectExpr("id % 500 as key1", "id as value1")
+            .groupBy("key1")
+            .count()
+            .toDF("key1", "cnt1")
+          val df2 = spark
+            .range(0, 1000, 1, numCoalesceInputPartitions)
+            .selectExpr("id % 500 as key2", "id as value2")
+          val join = df1
+            .join(df2, col("key1") === col("key2"))
+            .select(col("key1"), col("cnt1"), col("value2"))
+          val expected = spark
+            .range(0, 1000)
+            .selectExpr("id % 500 as key", "2 as cnt", "id as value")
+          (join, expected)
+        }
+      }
   }
 }

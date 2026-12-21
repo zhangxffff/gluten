@@ -36,7 +36,9 @@ import org.apache.spark.sql.execution.metric.SQLShuffleWriteMetricsReporter
 import org.apache.spark.sql.metric.SQLColumnarShuffleReadMetricsReporter
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-import scala.concurrent.Future
+import scala.concurrent.{CanAwait, ExecutionContext, Future}
+import scala.concurrent.duration.Duration
+import scala.util.Try
 
 case class ColumnarShuffleExchangeExec(
     override val outputPartitioning: Partitioning,
@@ -76,7 +78,30 @@ case class ColumnarShuffleExchangeExec(
     if (inputColumnarRDD.getNumPartitions == 0) {
       Future.successful(null)
     } else {
-      sparkContext.submitMapStage(columnarShuffleDependency)
+      val future = sparkContext.submitMapStage(columnarShuffleDependency)
+      BackendsApiManager.getSparkPlanExecApiInstance
+        .mapOutputStatisticsPostProcessor(metrics) match {
+        case Some(postProcess) =>
+          new ColumnarShuffleExchangeExec.MappedFutureAction[
+            MapOutputStatistics,
+            MapOutputStatistics](
+            future,
+            stats => {
+              if (stats == null || stats.bytesByPartitionId == null) {
+                stats
+              } else {
+                val adjusted = postProcess(stats.bytesByPartitionId)
+                if (adjusted eq stats.bytesByPartitionId) {
+                  stats
+                } else {
+                  new MapOutputStatistics(stats.shuffleId, adjusted)
+                }
+              }
+            }
+          )
+        case None =>
+          future
+      }
     }
   }
 
@@ -205,6 +230,46 @@ case class ColumnarShuffleExchangeExec(
 }
 
 object ColumnarShuffleExchangeExec extends Logging {
+  private val sameThreadExecutionContext: ExecutionContext =
+    ExecutionContext.fromExecutor((command: Runnable) => command.run())
+
+  final private[execution] class MappedFutureAction[T, U](underlying: FutureAction[T], f: T => U)
+    extends FutureAction[U] {
+    private val mapped: Future[U] = underlying.map(f)(sameThreadExecutionContext)
+
+    override def cancel(): Unit = underlying.cancel()
+
+    // Required by Spark 4.0+ FutureAction; omit `override` for Spark 3.x compatibility.
+    def cancel(reason: Option[String]): Unit = underlying.cancel()
+
+    override def isCancelled: Boolean = underlying.isCancelled
+
+    override def jobIds: Seq[Int] = underlying.jobIds
+
+    override def isCompleted: Boolean = mapped.isCompleted
+
+    override def value: Option[Try[U]] = mapped.value
+
+    override def onComplete[R](func: Try[U] => R)(implicit executor: ExecutionContext): Unit =
+      mapped.onComplete(func)
+
+    override def ready(atMost: Duration)(implicit permit: CanAwait): this.type = {
+      mapped.ready(atMost)
+      this
+    }
+
+    override def result(atMost: Duration)(implicit permit: CanAwait): U =
+      mapped.result(atMost)
+
+    override def transform[S](fn: Try[U] => Try[S])(implicit
+        executor: ExecutionContext): Future[S] =
+      mapped.transform(fn)
+
+    override def transformWith[S](
+        fn: Try[U] => Future[S])(implicit executor: ExecutionContext): Future[S] =
+      mapped.transformWith(fn)
+  }
+
   def apply(
       plan: ShuffleExchangeExec,
       child: SparkPlan,

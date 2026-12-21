@@ -604,6 +604,14 @@ class BoltTestSettings extends BackendTestSettings {
   enableSuite[GlutenLocalBroadcastExchangeSuite]
   enableSuite[GlutenCoalesceShufflePartitionsSuite]
     .excludeByPrefix("determining the number of reducers")
+    // These Gluten variants calibrate advisoryPartitionSizeInBytes to non-Cell shuffle sizes;
+    // Cell Shuffle reducer-coalescing coverage lives in BoltCellShuffleSuite.
+    .excludeByPrefix(
+      "Gluten - determining the number of reducers: aggregate operator",
+      "Gluten - determining the number of reducers: join operator",
+      "Gluten - determining the number of reducers: complex query 1",
+      "Gluten - determining the number of reducers: complex query 2"
+    )
   enableSuite[GlutenExchangeSuite]
     // ColumnarShuffleExchangeExec does not support doExecute() method
     .exclude("shuffling UnsafeRows in exchange")

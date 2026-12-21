@@ -500,6 +500,16 @@ trait SparkPlanExecApi {
       metrics: Map[String, SQLMetric],
       shuffleWriterType: ShuffleWriterType): Serializer
 
+  /**
+   * Return an optional post-processor for AQE MapOutputStatistics partition byte sizes.
+   *
+   * Called on the driver thread when submitting the shuffle map stage so backends can capture
+   * session configuration safely before the stage completes. Implementations must not mutate the
+   * input array and must preserve 0L entries.
+   */
+  def mapOutputStatisticsPostProcessor(
+      metrics: Map[String, SQLMetric]): Option[Array[Long] => Array[Long]] = None
+
   /** Create broadcast relation for BroadcastExchangeExec */
   def createBroadcastRelation(
       mode: BroadcastMode,

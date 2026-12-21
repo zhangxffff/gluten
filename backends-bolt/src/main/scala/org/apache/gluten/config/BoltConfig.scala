@@ -168,6 +168,12 @@ class BoltConfig(conf: SQLConf) extends GlutenConfig(conf) {
   def shuffleInsideBolt: Boolean =
     getConf(USE_BOLT_MEMORY_MANAGER) && getConf(GLUTEN_SHUFFLE_INSIDE_BOLT)
 
+  def columnarShuffleAqeTargetCompressionRatio: Double =
+    getConf(COLUMNAR_SHUFFLE_AQE_TARGET_COMPRESSION_RATIO)
+
+  def columnarShuffleAqeMaxScaleFactor: Double =
+    getConf(COLUMNAR_SHUFFLE_AQE_MAX_SCALE_FACTOR)
+
   def orcUseColumnNames: Boolean = getConf(ORC_USE_COLUMN_NAMES)
 
   def parquetUseColumnNames: Boolean = getConf(PARQUET_USE_COLUMN_NAMES)
@@ -1028,7 +1034,7 @@ object BoltConfig extends ConfigRegistry {
       .doc("Use Cell for forced or adaptive V1/V2 on all partitionings. " +
         "Forced row-based and adaptive row-based hash/range exchanges take precedence.")
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val CELL_ENABLE_STRING_DICTIONARY =
     buildConf("spark.gluten.sql.columnar.shuffle.cell.enableStringDictionary")
@@ -1116,6 +1122,33 @@ object BoltConfig extends ConfigRegistry {
       .bytesConf(ByteUnit.BYTE)
       .checkValue(_ > 0, "Cell spill bytes per stream must be positive")
       .createWithDefault(512L << 10)
+
+  val COLUMNAR_SHUFFLE_AQE_TARGET_COMPRESSION_RATIO =
+    buildConf("spark.gluten.sql.columnar.shuffle.aqeTargetCompressionRatio")
+      .internal()
+      .doc(
+        "Target shuffle compression ratio assumed by Spark AQE when sizing post-shuffle " +
+          "partitions. When a Bolt shuffle stage achieves a higher effective compression ratio " +
+          "(logical dataSize / compressed bytes), AQE MapOutputStatistics partition sizes are " +
+          "scaled up by min(ratio / target, aqeMaxScaleFactor) without modifying physical " +
+          "MapStatus. Set to 0 to disable.")
+      .doubleConf
+      .checkValue(
+        v => !v.isNaN && !v.isInfinite && v >= 0.0,
+        "AQE target compression ratio must be a finite non-negative number")
+      .createWithDefault(3.0)
+
+  val COLUMNAR_SHUFFLE_AQE_MAX_SCALE_FACTOR =
+    buildConf("spark.gluten.sql.columnar.shuffle.aqeMaxScaleFactor")
+      .internal()
+      .doc(
+        "Upper bound on the AQE MapOutputStatistics scale factor applied when effective " +
+          "Bolt shuffle compression ratio exceeds aqeTargetCompressionRatio.")
+      .doubleConf
+      .checkValue(
+        v => !v.isNaN && !v.isInfinite && v >= 1.0,
+        "AQE max scale factor must be a finite number >= 1.0")
+      .createWithDefault(4.0)
 
   val BOLT_ROW_BASED_SHUFFLE_THRESHOLD =
     buildConf("spark.gluten.sql.columnar.shuffle.rowBasedShuffleThreshold")
