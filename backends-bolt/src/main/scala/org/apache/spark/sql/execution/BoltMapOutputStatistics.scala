@@ -110,22 +110,13 @@ object BoltMapOutputStatistics {
       metrics: Map[String, SQLMetric],
       targetCompressionRatio: Double,
       maxScaleFactor: Double): Array[Long] = {
-    if (targetCompressionRatio <= 0.0 || maxScaleFactor <= 1.0 || bytesByPartitionId.isEmpty) {
-      return bytesByPartitionId
-    }
     val dataSize = metrics.get("dataSize").map(_.value).getOrElse(0L)
-    if (dataSize <= 0L) {
+    if (targetCompressionRatio <= 0.0 || maxScaleFactor <= 1.0 || dataSize <= 0L) {
       return bytesByPartitionId
     }
-    var compressedSum = 0L
-    var i = 0
-    while (i < bytesByPartitionId.length) {
-      val bytes = bytesByPartitionId(i)
-      if (bytes > 0L) {
-        compressedSum =
-          if (Long.MaxValue - compressedSum < bytes) Long.MaxValue else compressedSum + bytes
-      }
-      i += 1
+    val compressedSum = bytesByPartitionId.foldLeft(0L) {
+      (acc, b) =>
+        if (b <= 0L) acc else if (Long.MaxValue - acc < b) Long.MaxValue else acc + b
     }
     if (compressedSum <= 0L) {
       return bytesByPartitionId
@@ -134,31 +125,16 @@ object BoltMapOutputStatistics {
     // written so partial stage retries do not inflate the ratio via double-counted dataSize.
     val bytesWritten =
       metrics.get(SQLShuffleWriteMetricsReporter.SHUFFLE_BYTES_WRITTEN).map(_.value).getOrElse(0L)
-    val effectiveCompressedBytes = math.max(compressedSum, bytesWritten)
-    val ratio = dataSize.toDouble / effectiveCompressedBytes.toDouble
+    val ratio = dataSize.toDouble / math.max(compressedSum, bytesWritten).toDouble
     if (ratio <= targetCompressionRatio) {
       return bytesByPartitionId
     }
-    val scaleFactor = math.min(ratio / targetCompressionRatio, maxScaleFactor)
-    if (scaleFactor <= 1.0) {
-      return bytesByPartitionId
+    val factor = math.min(ratio / targetCompressionRatio, maxScaleFactor)
+    bytesByPartitionId.map {
+      case b if b <= 0L => b
+      case b =>
+        val scaled = b.toDouble * factor
+        if (scaled >= Long.MaxValue.toDouble) Long.MaxValue else math.max(1L, math.round(scaled))
     }
-    val scaled = new Array[Long](bytesByPartitionId.length)
-    i = 0
-    while (i < bytesByPartitionId.length) {
-      val bytes = bytesByPartitionId(i)
-      scaled(i) = if (bytes <= 0L) {
-        bytes
-      } else {
-        val scaledDouble = bytes.toDouble * scaleFactor
-        if (scaledDouble >= Long.MaxValue.toDouble) {
-          Long.MaxValue
-        } else {
-          math.max(1L, math.round(scaledDouble))
-        }
-      }
-      i += 1
-    }
-    scaled
   }
 }
