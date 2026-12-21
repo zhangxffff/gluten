@@ -83,6 +83,9 @@ class BoltCelebornColumnarShuffleWriter[K, V](
   private val enableVectorCombination =
     BoltConfig.get.enableVectorCombination
 
+  private val cellMapStatusCompressionFloorDivisor =
+    BoltConfig.get.cellMapStatusCompressionFloorDivisor
+
   private val shuffleWriterJniWrapper = BoltShuffleWriterJniWrapper.create(runtime)
 
   private var splitResult: BoltSplitResult = _
@@ -158,8 +161,12 @@ class BoltCelebornColumnarShuffleWriter[K, V](
     dep.metrics("compressTime").add(metrics.getCompressTime)
     dep.metrics("rssWriteTime").add(metrics.getTotalWriteTime)
     dep.metrics("rssPushTime").add(metrics.getTotalPushTime)
+    val useCellShuffle = metrics.getUseCellShuffle > 0
     partitionLengths = result.getPartitionLengthsList.asScala.toArray.map(l => l.toLong)
-    val rawPartitionLengths = result.getRawPartitionLengthsList.asScala.toArray.map(l => l.toLong)
+    val rawPartitionLengths = ColumnarShuffleWriter.extractRawPartitionLengths(
+      result,
+      useCellShuffle,
+      cellMapStatusCompressionFloorDivisor)
     val startNs = System.nanoTime
     pushMergedDataToCeleborn()
     dep.metrics("rssCloseWaitTime").add(System.nanoTime() - startNs)
@@ -168,7 +175,8 @@ class BoltCelebornColumnarShuffleWriter[K, V](
       ColumnarShuffleWriter.mapStatusPartitionLengths(
         partitionLengths,
         rawPartitionLengths,
-        metrics.getUseCellShuffle > 0),
+        useCellShuffle,
+        cellMapStatusCompressionFloorDivisor),
       mapId
     )
   }
@@ -238,7 +246,8 @@ class BoltCelebornColumnarShuffleWriter[K, V](
       ColumnarShuffleWriter.mapStatusPartitionLengths(
         partitionLengths,
         splitResult.getRawPartitionLengths,
-        splitResult.getUseCellShuffle > 0),
+        splitResult.getUseCellShuffle > 0,
+        cellMapStatusCompressionFloorDivisor),
       mapId
     )
 

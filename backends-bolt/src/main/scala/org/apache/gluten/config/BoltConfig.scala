@@ -128,6 +128,9 @@ class BoltConfig(conf: SQLConf) extends GlutenConfig(conf) {
     )
   }
 
+  def cellMapStatusCompressionFloorDivisor: Long =
+    getConf(CELL_MAP_STATUS_COMPRESSION_FLOOR_DIVISOR)
+
   def rowBasedShuffleThreshold: Long =
     getConf(BOLT_ROW_BASED_SHUFFLE_THRESHOLD)
 
@@ -1116,6 +1119,17 @@ object BoltConfig extends ConfigRegistry {
       .bytesConf(ByteUnit.BYTE)
       .checkValue(_ > 0, "Cell spill bytes per stream must be positive")
       .createWithDefault(512L << 10)
+
+  val CELL_MAP_STATUS_COMPRESSION_FLOOR_DIVISOR =
+    buildConf("spark.gluten.sql.columnar.shuffle.cell.mapStatusCompressionFloorDivisor")
+      .internal()
+      .doc(
+        "Minimum MapStatus size divisor for non-empty Cell shuffle partitions, clamping each " +
+          "reported partition size to at least ceil(rawPartitionLengths / divisor) to prevent " +
+          "AQE over-coalescing on highly compressed streams. Set to 0 to disable.")
+      .longConf
+      .checkValue(_ >= 0L, "Cell MapStatus compression floor divisor must be non-negative")
+      .createWithDefault(3L)
 
   val BOLT_ROW_BASED_SHUFFLE_THRESHOLD =
     buildConf("spark.gluten.sql.columnar.shuffle.rowBasedShuffleThreshold")

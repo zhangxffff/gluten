@@ -171,26 +171,60 @@ class BoltCellShuffleSuite extends BoltWholeStageTransformerSuite {
     }
   }
 
-  test("Cell MapStatus applies k=3 compression floor while preserving empty and non-Cell sizes") {
+  test(
+    "Cell MapStatus applies configurable compression floor while preserving empty and non-Cell") {
     val written = Array(0L, 100L, 500L, 10L, 5L)
     val raw = Array(0L, 900L, 900L, 31L, 0L)
 
     // Non-Cell shuffle returns partitionLengths unchanged.
     assert(
       org.apache.spark.shuffle.ColumnarShuffleWriter
-        .mapStatusPartitionLengths(written, raw, useCellShuffle = false)
+        .mapStatusPartitionLengths(written, raw, useCellShuffle = false, floorDivisor = 3L)
         .sameElements(written))
 
-    // Cell shuffle clamps non-empty partitions to at least ceil(raw / 3) while keeping 0 as 0.
-    val cellSizes = org.apache.spark.shuffle.ColumnarShuffleWriter
-      .mapStatusPartitionLengths(written, raw, useCellShuffle = true)
-    assert(cellSizes.sameElements(Array(0L, 300L, 500L, 11L, 5L)))
-
-    // Mismatched or missing rawPartitionLengths falls back safely to partitionLengths.
+    // Floor divisor <= 0 disables clamping.
     assert(
       org.apache.spark.shuffle.ColumnarShuffleWriter
-        .mapStatusPartitionLengths(written, Array.emptyLongArray, useCellShuffle = true)
+        .mapStatusPartitionLengths(written, raw, useCellShuffle = true, floorDivisor = 0L)
         .sameElements(written))
+
+    // Cell shuffle clamps non-empty partitions to at least ceil(raw / k) while keeping 0 as 0.
+    val cellSizes = org.apache.spark.shuffle.ColumnarShuffleWriter
+      .mapStatusPartitionLengths(written, raw, useCellShuffle = true, floorDivisor = 3L)
+    assert(cellSizes.sameElements(Array(0L, 300L, 500L, 11L, 5L)))
+
+    // Mismatched or missing arrays fall back safely to partitionLengths.
+    assert(
+      org.apache.spark.shuffle.ColumnarShuffleWriter
+        .mapStatusPartitionLengths(
+          written,
+          Array.emptyLongArray,
+          useCellShuffle = true,
+          floorDivisor = 3L)
+        .sameElements(written))
+    assert(
+      org.apache.spark.shuffle.ColumnarShuffleWriter
+        .mapStatusPartitionLengths(written, null, useCellShuffle = true, floorDivisor = 3L)
+        .sameElements(written))
+    assert(
+      org.apache.spark.shuffle.ColumnarShuffleWriter
+        .mapStatusPartitionLengths(null, raw, useCellShuffle = true, floorDivisor = 3L) == null)
+
+    val result = org.apache.gluten.proto.ShuffleWriterResult
+      .newBuilder()
+      .addRawPartitionLengths(10L)
+      .addRawPartitionLengths(20L)
+      .build()
+    assert(
+      org.apache.spark.shuffle.ColumnarShuffleWriter
+        .extractRawPartitionLengths(result, useCellShuffle = false, floorDivisor = 3L) == null)
+    assert(
+      org.apache.spark.shuffle.ColumnarShuffleWriter
+        .extractRawPartitionLengths(result, useCellShuffle = true, floorDivisor = 0L) == null)
+    assert(
+      org.apache.spark.shuffle.ColumnarShuffleWriter
+        .extractRawPartitionLengths(result, useCellShuffle = true, floorDivisor = 3L)
+        .sameElements(Array(10L, 20L)))
   }
 
   for (insideBolt <- Seq(true, false)) {
@@ -213,60 +247,82 @@ class BoltCellShuffleSuite extends BoltWholeStageTransformerSuite {
         assert(exchanges.size == 1)
         val exchange = exchanges.head
         assert(exchange.metrics("useCellShuffle").value > 0)
-        // 20000 rows * 4 BIGINT columns * 8 bytes = 640,000 bytes logical raw size.
-        assert(exchange.metrics("dataSize").value == 20000L * 32L)
+        // 20,000 rows * 4 BIGINT columns * (8B value + unconditional 1-bit validity) across
+        // 2 map tasks * 4 partitions (at most 1 rounding byte per column per partition payload).
+        val minExpected = 20000L * 32L + 4L * ((20000L + 7L) / 8L)
+        val maxExpected = minExpected + 4L * 2L * 4L
+        val dataSize = exchange.metrics("dataSize").value
+        assert(dataSize >= minExpected && dataSize <= maxExpected, s"dataSize=$dataSize")
       }
     }
   }
 
   for (insideBolt <- Seq(true, false)) {
     test(s"Cell MapStatus floor prevents AQE over-coalescing (shuffleInsideBolt=$insideBolt)") {
-      withSQLConf(
-        BoltConfig.FORCE_SHUFFLE_WRITER_TYPE.key -> "4",
-        BoltConfig.GLUTEN_SHUFFLE_INSIDE_BOLT.key -> insideBolt.toString,
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
-        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "true",
-        SQLConf.COALESCE_PARTITIONS_PARALLELISM_FIRST.key -> "false",
-        SQLConf.COALESCE_PARTITIONS_MIN_PARTITION_SIZE.key -> "1",
-        SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> "262144",
-        SQLConf.SHUFFLE_PARTITIONS.key -> "16",
-        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1"
-      ) {
-        val left = spark
-          .range(0, 100000, 1, 4)
-          .selectExpr(
-            "id % 100 AS k",
-            "100000L + (id % 64) AS c2",
-            "(id % 2) + 1L AS c3",
-            "id % 16 AS c4")
-        val right = spark
-          .range(0, 100, 1, 2)
-          .selectExpr("id AS k", "id + 1L AS r1")
-        val joined = left
-          .join(right, Seq("k"))
-          .agg(
-            count("*"),
-            sum(col("c2") + col("r1")),
-            sum(col("c3") + col("r1")),
-            sum(col("c4") + col("r1")))
-        val rows = joined.collect()
-        assert(rows.length == 1 && rows.head.getLong(0) == 100000L)
+      def runJoin(floorDivisor: Long): (Long, Int) = {
+        var maxDataSize = 0L
+        var maxCoalesced = 0
+        withSQLConf(
+          BoltConfig.FORCE_SHUFFLE_WRITER_TYPE.key -> "4",
+          BoltConfig.GLUTEN_SHUFFLE_INSIDE_BOLT.key -> insideBolt.toString,
+          BoltConfig.CELL_MAP_STATUS_COMPRESSION_FLOOR_DIVISOR.key -> floorDivisor.toString,
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+          SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "true",
+          SQLConf.COALESCE_PARTITIONS_PARALLELISM_FIRST.key -> "false",
+          SQLConf.COALESCE_PARTITIONS_MIN_PARTITION_SIZE.key -> "1",
+          SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> "262144",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "16",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1"
+        ) {
+          val left = spark
+            .range(0, 100000, 1, 4)
+            .selectExpr(
+              "id % 100 AS k",
+              "100000L + (id % 64) AS c2",
+              "(id % 2) + 1L AS c3",
+              "id % 16 AS c4")
+          val right = spark
+            .range(0, 100, 1, 2)
+            .selectExpr("id AS k", "id + 1L AS r1")
+          val joined = left
+            .join(right, Seq("k"))
+            .agg(
+              count("*"),
+              sum(col("c2") + col("r1")),
+              sum(col("c3") + col("r1")),
+              sum(col("c4") + col("r1")))
+          val rows = joined.collect()
+          assert(rows.length == 1 && rows.head.getLong(0) == 100000L)
 
-        val plan = joined.queryExecution.executedPlan
-        val exchanges = collect(plan) { case e: ColumnarShuffleExchangeExec => e }
-        assert(exchanges.nonEmpty, plan.toString)
-        assert(exchanges.forall(_.metrics("useCellShuffle").value > 0), plan.toString)
-        assert(exchanges.exists(_.metrics("dataSize").value == 100000L * 32L), plan.toString)
+          val plan = joined.queryExecution.executedPlan
+          val exchanges = collect(plan) { case e: ColumnarShuffleExchangeExec => e }
+          assert(exchanges.nonEmpty, plan.toString)
+          assert(exchanges.forall(_.metrics("useCellShuffle").value > 0), plan.toString)
+          maxDataSize = exchanges.map(_.metrics("dataSize").value).max
 
-        val shuffleReads = collect(plan) {
-          case r: org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec => r
+          val shuffleReads = collect(plan) {
+            case r: org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec => r
+          }
+          assert(shuffleReads.nonEmpty, plan.toString)
+          maxCoalesced = shuffleReads.map(_.partitionSpecs.size).max
         }
-        assert(shuffleReads.nonEmpty, plan.toString)
-        // Left side logical size is 100,000 * 32B = 3,200,000B. With the k=3 MapStatus floor
-        // (>= 1,066,667B) and 256 KiB advisory partition size, AQE keeps >= 4 partitions instead
-        // of over-coalescing down to 1 based on compressed Cell bytes.
-        assert(shuffleReads.map(_.partitionSpecs.size).max >= 4, plan.toString)
+        (maxDataSize, maxCoalesced)
       }
+
+      // 100,000 rows * 4 BIGINT columns * (8B value + unconditional 1-bit validity) across
+      // 4 map tasks * 16 partitions.
+      val minExpected = 100000L * 32L + 4L * ((100000L + 7L) / 8L)
+      val maxExpected = minExpected + 4L * 4L * 16L
+
+      // Default floor divisor (3): keeps >= 4 coalesced partitions instead of over-coalescing.
+      val (defaultDataSize, defaultPartitions) = runJoin(3L)
+      assert(defaultDataSize >= minExpected && defaultDataSize <= maxExpected)
+      assert(defaultPartitions >= 4)
+
+      // Disabled floor (0): compressed Cell bytes allow AQE to coalesce to fewer partitions.
+      val (disabledDataSize, disabledPartitions) = runJoin(0L)
+      assert(disabledDataSize >= minExpected && disabledDataSize <= maxExpected)
+      assert(disabledPartitions < defaultPartitions)
     }
   }
 }

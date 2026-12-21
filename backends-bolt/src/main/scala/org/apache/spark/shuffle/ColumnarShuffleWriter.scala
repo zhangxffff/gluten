@@ -147,6 +147,9 @@ class ColumnarShuffleWriter[K, V](
   private val enableVectorCombination =
     BoltConfig.get.enableVectorCombination
 
+  private val cellMapStatusCompressionFloorDivisor =
+    BoltConfig.get.cellMapStatusCompressionFloorDivisor
+
   private val reAllocThreshold = GlutenConfig.get.columnarShuffleReallocThreshold
 
   private val runtime = Runtimes.contextInstance(BackendsApiManager.getBackendName, "ShuffleWriter")
@@ -247,8 +250,12 @@ class ColumnarShuffleWriter[K, V](
     dep.metrics("dataSize").add(metrics.getDataSize)
     dep.metrics("useRowBased").add(metrics.getUseRowBased)
     dep.metrics("useCellShuffle").add(metrics.getUseCellShuffle)
+    val useCellShuffle = metrics.getUseCellShuffle > 0
     partitionLengths = result.getPartitionLengthsList.asScala.toArray.map(l => l.toLong)
-    val rawPartitionLengths = result.getRawPartitionLengthsList.asScala.toArray.map(l => l.toLong)
+    val rawPartitionLengths = ColumnarShuffleWriter.extractRawPartitionLengths(
+      result,
+      useCellShuffle,
+      cellMapStatusCompressionFloorDivisor)
     try {
       shuffleBlockResolver.writeMetadataFileAndCommit(
         dep.shuffleId,
@@ -270,7 +277,8 @@ class ColumnarShuffleWriter[K, V](
       ColumnarShuffleWriter.mapStatusPartitionLengths(
         partitionLengths,
         rawPartitionLengths,
-        metrics.getUseCellShuffle > 0),
+        useCellShuffle,
+        cellMapStatusCompressionFloorDivisor),
       mapId
     )
   }
@@ -387,7 +395,8 @@ class ColumnarShuffleWriter[K, V](
       ColumnarShuffleWriter.mapStatusPartitionLengths(
         partitionLengths,
         splitResult.getRawPartitionLengths,
-        splitResult.getUseCellShuffle > 0),
+        splitResult.getUseCellShuffle > 0,
+        cellMapStatusCompressionFloorDivisor),
       mapId
     )
   }
@@ -437,26 +446,41 @@ class ColumnarShuffleWriter[K, V](
 }
 
 object ColumnarShuffleWriter {
+  private[apache] def extractRawPartitionLengths(
+      result: ShuffleWriterResult,
+      useCellShuffle: Boolean,
+      floorDivisor: Long): Array[Long] = {
+    if (!useCellShuffle || floorDivisor <= 0L) {
+      return null
+    }
+    val count = result.getRawPartitionLengthsCount
+    val lengths = new Array[Long](count)
+    var i = 0
+    while (i < count) {
+      lengths(i) = result.getRawPartitionLengths(i)
+      i += 1
+    }
+    lengths
+  }
+
   // Cell shuffle stacks columnar encoding (bit-packing, FOR, dictionary) with
   // block/stream compression, so on-disk partitionLengths can compress well
   // beyond Bolt V2's typical ~3x ratio and cause Spark AQE
   // CoalesceShufflePartitions to under-parallelize CPU-heavy downstream stages.
-  // Clamp only the sizes reported to MapStatus (never the .index file's actual
-  // partitionLengths) to at least ceil(rawPartitionLengths / 3) for non-empty
-  // Cell partitions.
-  private[apache] val CELL_MAP_STATUS_COMPRESSION_FLOOR_DIVISOR: Long = 3L
-
+  // When floorDivisor > 0, clamp only the sizes reported to MapStatus (never
+  // the .index file's actual partitionLengths) to at least
+  // ceil(rawPartitionLengths / floorDivisor) for non-empty Cell partitions.
   private[apache] def mapStatusPartitionLengths(
       partitionLengths: Array[Long],
       rawPartitionLengths: Array[Long],
-      useCellShuffle: Boolean): Array[Long] = {
+      useCellShuffle: Boolean,
+      floorDivisor: Long): Array[Long] = {
     if (
-      !useCellShuffle || rawPartitionLengths == null ||
-      rawPartitionLengths.length != partitionLengths.length
+      !useCellShuffle || floorDivisor <= 0L || partitionLengths == null ||
+      rawPartitionLengths == null || rawPartitionLengths.length != partitionLengths.length
     ) {
       return partitionLengths
     }
-    val k = CELL_MAP_STATUS_COMPRESSION_FLOOR_DIVISOR
     val adjusted = new Array[Long](partitionLengths.length)
     var i = 0
     while (i < partitionLengths.length) {
@@ -465,7 +489,7 @@ object ColumnarShuffleWriter {
         adjusted(i) = written
       } else {
         val raw = rawPartitionLengths(i)
-        val floor = if (raw > 0L) (raw - 1L) / k + 1L else 0L
+        val floor = if (raw > 0L) (raw - 1L) / floorDivisor + 1L else 0L
         adjusted(i) = math.max(written, floor)
       }
       i += 1

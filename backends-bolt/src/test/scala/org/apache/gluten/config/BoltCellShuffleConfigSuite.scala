@@ -161,4 +161,20 @@ class BoltCellShuffleConfigSuite extends AnyFunSuite {
         assert(reader.getPreferCellShuffle == config.preferCellShuffle)
     }
   }
+
+  test("Cell MapStatus compression floor divisor validates non-negative values") {
+    val sqlConf = new SQLConf
+    val conf = new BoltConfig(sqlConf)
+    assert(conf.cellMapStatusCompressionFloorDivisor == 3L)
+    Seq(0L, 1L, 5L).foreach {
+      divisor =>
+        sqlConf.setConfString(
+          BoltConfig.CELL_MAP_STATUS_COMPRESSION_FLOOR_DIVISOR.key,
+          divisor.toString)
+        assert(conf.cellMapStatusCompressionFloorDivisor == divisor)
+    }
+    assertThrows[IllegalArgumentException] {
+      sqlConf.setConfString(BoltConfig.CELL_MAP_STATUS_COMPRESSION_FLOOR_DIVISOR.key, "-1")
+    }
+  }
 }
