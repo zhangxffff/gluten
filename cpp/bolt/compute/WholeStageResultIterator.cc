@@ -90,7 +90,9 @@ WholeStageResultIterator::WholeStageResultIterator(
     const std::vector<bytedance::bolt::core::PlanNodeId>& streamIds,
     const std::string spillDir,
     const std::unordered_map<std::string, std::string>& confMap,
-    const SparkTaskInfo& taskInfo)
+    const SparkTaskInfo& taskInfo,
+    std::unordered_map<bytedance::bolt::core::PlanNodeId, std::vector<bytedance::bolt::core::PlanNodeId>>
+        elidedNodeIdsAfter)
     : memoryManager_(memoryManager),
       spillDir_(spillDir),
       boltCfg_(
@@ -100,6 +102,7 @@ WholeStageResultIterator::WholeStageResultIterator(
 #ifdef GLUTEN_ENABLE_GPU
       lock_(mutex_, std::defer_lock),
 #endif
+      elidedNodeIdsAfter_(std::move(elidedNodeIdsAfter)),
       scanNodeIds_(scanNodeIds),
       scanInfos_(scanInfos),
       streamIds_(streamIds) {
@@ -495,6 +498,20 @@ int64_t WholeStageResultIterator::spillFixedSize(int64_t size) {
   return shrunken;
 }
 
+void WholeStageResultIterator::appendElidedNodeIds(
+    const bolt::core::PlanNodeId& planNodeId,
+    std::vector<bolt::core::PlanNodeId>& nodeIds) {
+  auto it = elidedNodeIdsAfter_.find(planNodeId);
+  if (it == elidedNodeIdsAfter_.end()) {
+    return;
+  }
+  for (const auto& elidedId : it->second) {
+    omittedNodeIds_.insert(elidedId);
+    elidedOutputSource_[elidedId] = planNodeId;
+    nodeIds.emplace_back(elidedId);
+  }
+}
+
 void WholeStageResultIterator::getOrderedNodeIds(
     const std::shared_ptr<const bolt::core::PlanNode>& planNode,
     std::vector<bolt::core::PlanNodeId>& nodeIds) {
@@ -515,6 +532,7 @@ void WholeStageResultIterator::getOrderedNodeIds(
     }
     getOrderedNodeIds(sourceNode, nodeIds);
     nodeIds.emplace_back(planNode->id());
+    appendElidedNodeIds(planNode->id(), nodeIds);
     return;
   }
 
@@ -534,6 +552,7 @@ void WholeStageResultIterator::getOrderedNodeIds(
       getOrderedNodeIds(projectSource, nodeIds);
     }
     nodeIds.emplace_back(planNode->id());
+    appendElidedNodeIds(planNode->id(), nodeIds);
     return;
   }
 
@@ -547,6 +566,7 @@ void WholeStageResultIterator::getOrderedNodeIds(
     omittedNodeIds_.insert(planNode->id());
   } else {
     nodeIds.emplace_back(planNode->id());
+    appendElidedNodeIds(planNode->id(), nodeIds);
   }
 }
 
@@ -626,7 +646,8 @@ void WholeStageResultIterator::collectMetrics() {
 
   auto planStats = bolt::exec::toPlanStats(taskStats);
   try {
-    metrics_ = bolt_metrics::toMetrics(planStats, orderedNodeIds_, omittedNodeIds_, loadLazyVectorTime_);
+    metrics_ =
+        bolt_metrics::toMetrics(planStats, orderedNodeIds_, omittedNodeIds_, loadLazyVectorTime_, elidedOutputSource_);
   } catch (const std::runtime_error&) {
     LOG(WARNING) << "Plan Node: " << std::endl << boltPlan_->toString(true, true);
     throw;

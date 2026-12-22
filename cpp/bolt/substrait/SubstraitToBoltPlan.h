@@ -186,6 +186,12 @@ class SubstraitToBoltPlanConverter {
     return splitInfoMap_;
   }
 
+  /// Return elided plan node IDs grouped by the surviving plan node ID they were folded into,
+  /// ordered bottom-up (innermost elided node first).
+  const std::unordered_map<core::PlanNodeId, std::vector<core::PlanNodeId>>& elidedNodeIdsAfter() const {
+    return elidedNodeIdsAfter_;
+  }
+
   /// Used to insert certain plan node as input. The plan node
   /// id will start from the setted one.
   void insertInputNode(uint64_t inputIdx, const std::shared_ptr<const core::PlanNode>& inputNode, int planNodeId) {
@@ -259,6 +265,16 @@ class SubstraitToBoltPlanConverter {
   /// starting from zero.
   std::string nextPlanNodeId();
 
+  /// Returns unique ID with a non-numeric prefix for elided plan nodes so
+  /// numeric ID scans (e.g., SparkShuffleWriterNode) never collide with them.
+  std::string nextElidedPlanNodeId();
+
+  /// Attempt to fold a pure column-pruning/reordering projection into childNode
+  /// or elide an identity projection. Returns nullptr if folding is not safe.
+  core::PlanNodePtr tryFoldPureColumnProjection(
+      const core::PlanNodePtr& childNode,
+      const std::vector<core::TypedExprPtr>& expressions);
+
   /// Used to convert AggregateRel into Bolt plan node.
   /// The output of child node will be used as the input of Aggregation.
   std::shared_ptr<const core::PlanNode> toBoltAgg(
@@ -320,6 +336,9 @@ class SubstraitToBoltPlanConverter {
   bool validationMode_ = false;
 
   bool useIcuRegex_ = false;
+
+  int elidedPlanNodeId_ = 0;
+  std::unordered_map<core::PlanNodeId, std::vector<core::PlanNodeId>> elidedNodeIdsAfter_;
 };
 
 } // namespace gluten

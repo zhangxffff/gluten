@@ -136,7 +136,8 @@ RowTypePtr getJoinInputType(const core::PlanNodePtr& leftNode, const core::PlanN
 RowTypePtr getJoinOutputType(
     const core::PlanNodePtr& leftNode,
     const core::PlanNodePtr& rightNode,
-    const core::JoinType& joinType) {
+    const core::JoinType& joinType,
+    const std::string& matchColumnName = "exists") {
   // Decide output type.
   // Output of right semi join cannot include columns from the left side.
   bool outputMayIncludeLeftColumns = !(core::isRightSemiFilterJoin(joinType) || core::isRightSemiProjectJoin(joinType));
@@ -154,7 +155,7 @@ RowTypePtr getJoinOutputType(
     if (core::isLeftSemiProjectJoin(joinType)) {
       std::vector<std::string> outputNames = leftNode->outputType()->names();
       std::vector<TypePtr> outputTypes = leftNode->outputType()->children();
-      outputNames.emplace_back("exists");
+      outputNames.emplace_back(matchColumnName);
       outputTypes.emplace_back(BOOLEAN());
       return std::make_shared<const RowType>(std::move(outputNames), std::move(outputTypes));
     } else {
@@ -166,7 +167,7 @@ RowTypePtr getJoinOutputType(
     if (core::isRightSemiProjectJoin(joinType)) {
       std::vector<std::string> outputNames = rightNode->outputType()->names();
       std::vector<TypePtr> outputTypes = rightNode->outputType()->children();
-      outputNames.emplace_back("exists");
+      outputNames.emplace_back(matchColumnName);
       outputTypes.emplace_back(BOOLEAN());
       return std::make_shared<const RowType>(std::move(outputNames), std::move(outputTypes));
     } else {
@@ -344,31 +345,23 @@ core::PlanNodePtr SubstraitToBoltPlanConverter::toBoltPlan(const ::substrait::Jo
     filter = exprConverter_->toBoltExpr(sJoin.post_join_filter(), inputRowType);
   }
 
+  auto nodeId = nextPlanNodeId();
+  std::string matchColName = fmt::format("exists_{}", nodeId);
+  while (leftNode->outputType()->containsChild(matchColName) || rightNode->outputType()->containsChild(matchColName)) {
+    matchColName += "_";
+  }
+  auto outputType = getJoinOutputType(leftNode, rightNode, joinType, matchColName);
+
   if (sJoin.has_advanced_extension() &&
       SubstraitParser::configSetInOptimization(sJoin.advanced_extension(), "isSMJ=")) {
     // Create MergeJoinNode node
     return std::make_shared<core::MergeJoinNode>(
-        nextPlanNodeId(),
-        joinType,
-        leftKeys,
-        rightKeys,
-        filter,
-        leftNode,
-        rightNode,
-        getJoinOutputType(leftNode, rightNode, joinType));
+        nodeId, joinType, leftKeys, rightKeys, filter, leftNode, rightNode, std::move(outputType));
 
   } else {
     // Create HashJoinNode node
     return std::make_shared<core::HashJoinNode>(
-        nextPlanNodeId(),
-        joinType,
-        isNullAwareAntiJoin,
-        leftKeys,
-        rightKeys,
-        filter,
-        leftNode,
-        rightNode,
-        getJoinOutputType(leftNode, rightNode, joinType));
+        nodeId, joinType, isNullAwareAntiJoin, leftKeys, rightKeys, filter, leftNode, rightNode, std::move(outputType));
   }
 }
 
@@ -427,13 +420,18 @@ core::PlanNodePtr SubstraitToBoltPlanConverter::toBoltPlan(const ::substrait::Ne
     joinConditions = exprConverter_->toBoltExpr(nestedLoopJoinRel.expression(), inputRowType);
   }
 
+  auto nodeId = nextPlanNodeId();
+  std::string matchColName = fmt::format("exists_{}", nodeId);
+  while (leftNode->outputType()->containsChild(matchColName) || rightNode->outputType()->containsChild(matchColName)) {
+    matchColName += "_";
+  }
   return std::make_shared<core::NestedLoopJoinNode>(
-      nextPlanNodeId(),
+      nodeId,
       joinType,
       joinConditions,
       leftNode,
       rightNode,
-      getJoinOutputType(leftNode, rightNode, joinType));
+      getJoinOutputType(leftNode, rightNode, joinType, matchColName));
 }
 
 core::PlanNodePtr SubstraitToBoltPlanConverter::toBoltPlan(const ::substrait::AggregateRel& aggRel) {
@@ -519,6 +517,157 @@ core::PlanNodePtr SubstraitToBoltPlanConverter::toBoltPlan(const ::substrait::Ag
   }
 }
 
+core::PlanNodePtr SubstraitToBoltPlanConverter::tryFoldPureColumnProjection(
+    const core::PlanNodePtr& childNode,
+    const std::vector<core::TypedExprPtr>& expressions) {
+  if (!boltCfg_->get<bool>(kEliminateRedundantProject, kEliminateRedundantProjectDefault)) {
+    return nullptr;
+  }
+
+  const auto& inputType = childNode->outputType();
+  std::vector<column_index_t> selectedIndices;
+  selectedIndices.reserve(expressions.size());
+  std::vector<bool> seenIndices(inputType->size(), false);
+  bool hasDuplicates = false;
+
+  for (const auto& expr : expressions) {
+    auto field = std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(expr);
+    if (field == nullptr || !field->isInputColumn()) {
+      return nullptr;
+    }
+    auto idxOpt = inputType->getChildIdxIfExists(field->name());
+    if (!idxOpt.has_value() || !field->type()->equivalent(*inputType->childAt(*idxOpt))) {
+      return nullptr;
+    }
+    auto idx = *idxOpt;
+    if (seenIndices[idx]) {
+      hasDuplicates = true;
+    } else {
+      seenIndices[idx] = true;
+    }
+    selectedIndices.emplace_back(idx);
+  }
+
+  bool isIdentity = (selectedIndices.size() == inputType->size());
+  if (isIdentity) {
+    for (size_t i = 0; i < selectedIndices.size(); ++i) {
+      if (selectedIndices[i] != i) {
+        isIdentity = false;
+        break;
+      }
+    }
+  }
+
+  // Rule A: Identity projection over non-FilterNode. Do not fold over FilterNode
+  // because Bolt LocalPlanner already fuses FilterNode + ProjectNode into one
+  // FilterProject and WholeStageResultIterator omits FilterNode metrics.
+  if (isIdentity && std::dynamic_pointer_cast<const core::FilterNode>(childNode) == nullptr) {
+    elidedNodeIdsAfter_[childNode->id()].emplace_back(nextElidedPlanNodeId());
+    return childNode;
+  }
+
+  if (hasDuplicates) {
+    return nullptr;
+  }
+
+  auto buildPrunedOutputType = [&]() -> RowTypePtr {
+    std::vector<std::string> outNames;
+    std::vector<TypePtr> outTypes;
+    outNames.reserve(selectedIndices.size());
+    outTypes.reserve(selectedIndices.size());
+    for (auto idx : selectedIndices) {
+      outNames.emplace_back(inputType->nameOf(idx));
+      outTypes.emplace_back(inputType->childAt(idx));
+    }
+    return std::make_shared<const RowType>(std::move(outNames), std::move(outTypes));
+  };
+
+  // Rule B: HashJoinNode.
+  if (auto hashJoin = std::dynamic_pointer_cast<const core::HashJoinNode>(childNode)) {
+    const auto joinType = hashJoin->joinType();
+    if (core::isLeftSemiProjectJoin(joinType) || core::isRightSemiProjectJoin(joinType)) {
+      if (selectedIndices.empty() || selectedIndices.back() != inputType->size() - 1) {
+        return nullptr;
+      }
+    }
+    // Guard against HashProbe::canReplaceWithDynamicFilter_ ignoring right semi joins.
+    if (core::isRightSemiFilterJoin(joinType) && selectedIndices.empty()) {
+      return nullptr;
+    }
+    if (core::isRightSemiProjectJoin(joinType) && selectedIndices.size() < 2) {
+      return nullptr;
+    }
+    auto foldedJoin = std::make_shared<core::HashJoinNode>(
+        hashJoin->id(),
+        joinType,
+        hashJoin->isNullAware(),
+        hashJoin->leftKeys(),
+        hashJoin->rightKeys(),
+        hashJoin->filter(),
+        hashJoin->sources()[0],
+        hashJoin->sources()[1],
+        buildPrunedOutputType());
+    elidedNodeIdsAfter_[hashJoin->id()].emplace_back(nextElidedPlanNodeId());
+    return foldedJoin;
+  }
+
+  // Rule C: MergeJoinNode.
+  if (auto mergeJoin = std::dynamic_pointer_cast<const core::MergeJoinNode>(childNode)) {
+    auto foldedJoin = std::make_shared<core::MergeJoinNode>(
+        mergeJoin->id(),
+        mergeJoin->joinType(),
+        mergeJoin->leftKeys(),
+        mergeJoin->rightKeys(),
+        mergeJoin->filter(),
+        mergeJoin->sources()[0],
+        mergeJoin->sources()[1],
+        buildPrunedOutputType());
+    elidedNodeIdsAfter_[mergeJoin->id()].emplace_back(nextElidedPlanNodeId());
+    return foldedJoin;
+  }
+
+  // Rule D: NestedLoopJoinNode.
+  if (auto nlj = std::dynamic_pointer_cast<const core::NestedLoopJoinNode>(childNode)) {
+    const auto joinType = nlj->joinType();
+    if (core::isLeftSemiProjectJoin(joinType)) {
+      if (selectedIndices.empty() || selectedIndices.back() != inputType->size() - 1) {
+        return nullptr;
+      }
+    }
+    auto foldedJoin = std::make_shared<core::NestedLoopJoinNode>(
+        nlj->id(), joinType, nlj->joinCondition(), nlj->sources()[0], nlj->sources()[1], buildPrunedOutputType());
+    elidedNodeIdsAfter_[nlj->id()].emplace_back(nextElidedPlanNodeId());
+    return foldedJoin;
+  }
+
+  // Rule E: ProjectNode (only drop pure input column references).
+  if (auto prevProject = std::dynamic_pointer_cast<const core::ProjectNode>(childNode)) {
+    const auto& prevExprs = prevProject->projections();
+    for (size_t i = 0; i < prevExprs.size(); ++i) {
+      if (!seenIndices[i]) {
+        auto field = std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(prevExprs[i]);
+        if (field == nullptr || !field->isInputColumn()) {
+          return nullptr;
+        }
+      }
+    }
+    std::vector<std::string> newNames;
+    std::vector<core::TypedExprPtr> newExprs;
+    newNames.reserve(selectedIndices.size());
+    newExprs.reserve(selectedIndices.size());
+    for (auto idx : selectedIndices) {
+      newNames.emplace_back(prevProject->names()[idx]);
+      newExprs.emplace_back(prevExprs[idx]);
+    }
+    auto foldedProject = std::make_shared<core::ProjectNode>(
+        prevProject->id(), std::move(newNames), std::move(newExprs), prevProject->sources()[0]);
+    elidedNodeIdsAfter_[prevProject->id()].emplace_back(nextElidedPlanNodeId());
+    return foldedProject;
+  }
+
+  return nullptr;
+}
+
 core::PlanNodePtr SubstraitToBoltPlanConverter::toBoltPlan(const ::substrait::ProjectRel& projectRel) {
   auto childNode = convertSingleInput<::substrait::ProjectRel>(projectRel);
   // Construct Bolt Expressions.
@@ -549,9 +698,8 @@ core::PlanNodePtr SubstraitToBoltPlanConverter::toBoltPlan(const ::substrait::Pr
     projectNames.emplace_back(SubstraitParser::makeNodeName(planNodeId_, startIdx + i));
   }
 
-  if (projectRel.has_common()) {
-    auto relCommon = projectRel.common();
-    const auto& emit = relCommon.emit();
+  if (projectRel.has_common() && projectRel.common().has_emit()) {
+    const auto& emit = projectRel.common().emit();
     int emitSize = emit.output_mapping_size();
     std::vector<std::string> emitProjectNames;
     std::vector<core::TypedExprPtr> emitExpressions;
@@ -560,13 +708,21 @@ core::PlanNodePtr SubstraitToBoltPlanConverter::toBoltPlan(const ::substrait::Pr
 
     for (int i = 0; i < emitSize; i++) {
       int32_t mapId = emit.output_mapping(i);
-      emitProjectNames.emplace_back(std::move(projectNames[mapId]));
-      emitExpressions.emplace_back(std::move(expressions[mapId]));
+      emitProjectNames.emplace_back(projectNames[mapId]);
+      emitExpressions.emplace_back(expressions[mapId]);
+    }
+
+    if (auto folded = tryFoldPureColumnProjection(childNode, emitExpressions)) {
+      return folded;
     }
 
     return std::make_shared<core::ProjectNode>(
         nextPlanNodeId(), std::move(emitProjectNames), std::move(emitExpressions), std::move(childNode));
   } else {
+    if (auto folded = tryFoldPureColumnProjection(childNode, expressions)) {
+      return folded;
+    }
+
     return std::make_shared<core::ProjectNode>(
         nextPlanNodeId(), std::move(projectNames), std::move(expressions), std::move(childNode));
   }
@@ -1553,6 +1709,10 @@ std::string SubstraitToBoltPlanConverter::nextPlanNodeId() {
   auto id = fmt::format("{}", planNodeId_);
   planNodeId_++;
   return id;
+}
+
+std::string SubstraitToBoltPlanConverter::nextElidedPlanNodeId() {
+  return fmt::format("elided_{}", elidedPlanNodeId_++);
 }
 
 void SubstraitToBoltPlanConverter::constructFunctionMap(const ::substrait::Plan& substraitPlan) {

@@ -1081,4 +1081,14 @@ object BoltConfig extends ConfigRegistry {
       .doc("Maps table field names to file field names using names, not indices for Parquet files.")
       .booleanConf
       .createWithDefault(true)
+
+  val ELIMINATE_REDUNDANT_PROJECT =
+    buildConf("spark.gluten.sql.columnar.backend.bolt.eliminateRedundantProject")
+      .internal()
+      .doc(
+        "When true, fold pure column-pruning/reordering ProjectRel (including Join " +
+          "postProjection) into upstream Bolt plan nodes during Substrait-to-Bolt plan " +
+          "conversion.")
+      .booleanConf
+      .createWithDefault(true)
 }

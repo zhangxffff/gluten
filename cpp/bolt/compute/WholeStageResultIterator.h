@@ -43,7 +43,9 @@ class WholeStageResultIterator : public SplitAwareColumnarBatchIterator {
       const std::vector<bytedance::bolt::core::PlanNodeId>& streamIds,
       const std::string spillDir,
       const std::unordered_map<std::string, std::string>& confMap,
-      const SparkTaskInfo& taskInfo);
+      const SparkTaskInfo& taskInfo,
+      std::unordered_map<bytedance::bolt::core::PlanNodeId, std::vector<bytedance::bolt::core::PlanNodeId>>
+          elidedNodeIdsAfter = {});
 
   virtual ~WholeStageResultIterator() {
     if (task_ != nullptr && task_->isRunning()) {
@@ -101,6 +103,10 @@ class WholeStageResultIterator : public SplitAwareColumnarBatchIterator {
       const std::shared_ptr<const bytedance::bolt::core::PlanNode>&,
       std::vector<bytedance::bolt::core::PlanNodeId>& nodeIds);
 
+  void appendElidedNodeIds(
+      const bytedance::bolt::core::PlanNodeId& planNodeId,
+      std::vector<bytedance::bolt::core::PlanNodeId>& nodeIds);
+
   /// Create connector config.
   std::shared_ptr<bytedance::bolt::config::ConfigBase> createConnectorConfig();
 
@@ -146,6 +152,9 @@ class WholeStageResultIterator : public SplitAwareColumnarBatchIterator {
 
   /// Node ids should be omitted in metrics.
   std::unordered_set<bytedance::bolt::core::PlanNodeId> omittedNodeIds_;
+  std::unordered_map<bytedance::bolt::core::PlanNodeId, std::vector<bytedance::bolt::core::PlanNodeId>>
+      elidedNodeIdsAfter_;
+  std::unordered_map<bytedance::bolt::core::PlanNodeId, bytedance::bolt::core::PlanNodeId> elidedOutputSource_;
   std::vector<bytedance::bolt::core::PlanNodeId> scanNodeIds_;
   std::vector<std::shared_ptr<SplitInfo>> scanInfos_;
   std::vector<bytedance::bolt::core::PlanNodeId> streamIds_;
