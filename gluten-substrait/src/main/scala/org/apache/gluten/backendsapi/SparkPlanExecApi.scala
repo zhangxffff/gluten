@@ -51,8 +51,6 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 import java.io.{ObjectInputStream, ObjectOutputStream}
 import java.util.{List => JList}
 
-import scala.concurrent.Future
-
 trait SparkPlanExecApi {
 
   /**
@@ -501,18 +499,6 @@ trait SparkPlanExecApi {
       schema: StructType,
       metrics: Map[String, SQLMetric],
       shuffleWriterType: ShuffleWriterType): Serializer
-
-  /**
-   * Submit a shuffle map stage for AQE.
-   *
-   * Defaults to evaluating `defaultSubmit`. Backends that calibrate AQE MapOutputStatistics may
-   * override this to transform the completed statistics without mutating physical MapStatus or
-   * losing FutureAction cancellation semantics.
-   */
-  def submitShuffleMapStage[T](
-      dependency: ShuffleDependency[_, _, _],
-      metrics: Map[String, SQLMetric],
-      defaultSubmit: => Future[T]): Future[T] = defaultSubmit
 
   /** Create broadcast relation for BroadcastExchangeExec */
   def createBroadcastRelation(

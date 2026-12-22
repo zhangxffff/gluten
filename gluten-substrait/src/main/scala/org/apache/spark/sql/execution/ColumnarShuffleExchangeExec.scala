@@ -76,10 +76,7 @@ case class ColumnarShuffleExchangeExec(
     if (inputColumnarRDD.getNumPartitions == 0) {
       Future.successful(null)
     } else {
-      BackendsApiManager.getSparkPlanExecApiInstance.submitShuffleMapStage(
-        columnarShuffleDependency,
-        metrics,
-        sparkContext.submitMapStage(columnarShuffleDependency))
+      sparkContext.submitMapStage(columnarShuffleDependency)
     }
   }
 

@@ -66,7 +66,6 @@ import org.apache.commons.lang3.ClassUtils
 import java.util.{ArrayList => JArrayList, List => JList, Locale}
 
 import scala.collection.JavaConverters._
-import scala.concurrent.Future
 
 class BoltSparkPlanExecApi extends SparkPlanExecApi {
 
@@ -1326,10 +1325,4 @@ class BoltSparkPlanExecApi extends SparkPlanExecApi {
         }
     }
   }
-
-  override def submitShuffleMapStage[T](
-      dependency: ShuffleDependency[_, _, _],
-      metrics: Map[String, SQLMetric],
-      defaultSubmit: => Future[T]): Future[T] =
-    BoltMapOutputStatistics.submitMapStage(dependency, metrics, defaultSubmit)
 }
