@@ -549,7 +549,8 @@ class BoltTestSettings extends BackendTestSettings {
   enableSuite[GlutenLocalBroadcastExchangeSuite]
   enableSuite[GlutenCoalesceShufflePartitionsSuite]
     .excludeByPrefix("determining the number of reducers")
-    // These Gluten variants hardcode advisoryPartitionSizeInBytes to non-Cell shuffle sizes.
+    // These Gluten variants hardcode advisoryPartitionSizeInBytes to non-Cell shuffle sizes;
+    // AQE coalescing with Cell shuffle is covered by BoltAdaptiveQueryExecSuite.
     .excludeByPrefix(
       "Gluten - determining the number of reducers: aggregate operator",
       "Gluten - determining the number of reducers: join operator",
