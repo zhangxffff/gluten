@@ -45,6 +45,10 @@ class BoltPlanConverter {
     return substraitBoltPlanConverter_.splitInfos();
   }
 
+  const std::unordered_map<bytedance::bolt::core::PlanNodeId, uint32_t>& elidedProjectCounts() const {
+    return substraitBoltPlanConverter_.elidedProjectCounts();
+  }
+
  private:
   bool validationMode_;
 

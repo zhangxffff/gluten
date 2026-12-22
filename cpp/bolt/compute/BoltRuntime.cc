@@ -209,7 +209,8 @@ std::shared_ptr<ResultIterator> BoltRuntime::createResultIterator(
       streamIds,
       spillDir,
       confMap_,
-      taskInfo_.has_value() ? taskInfo_.value() : SparkTaskInfo{});
+      taskInfo_.has_value() ? taskInfo_.value() : SparkTaskInfo{},
+      boltPlanConverter.elidedProjectCounts());
   auto ans = std::make_shared<ResultIterator>(std::move(wholeStageIter), this);
   if (gluten::BoltGlutenMemoryManager::enabled()) {
     std::weak_ptr<ResultIterator> weakAns = ans;
