@@ -1280,9 +1280,9 @@ class BoltAdaptiveQueryExecSuite extends AdaptiveQueryExecSuite with GlutenSQLTe
           assert(read.head.partitionSpecs.size == totalNumber)
         }
 
-        // Changed ADVISORY_PARTITION_SIZE_IN_BYTES from 150 to 140 to match Bolt shuffle
-        // partition sizes (both V2 and Cell).
-        withSQLConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> "140") {
+        // Match upstream Spark's advisory size (150), which fits both Bolt V2 and Cell
+        // partition sizes with comfortable headroom.
+        withSQLConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> "150") {
           // V2 partition sizes: [0, 208, 54, 54, 54]; Cell: [0, 204, 66, 66, 66]
           checkPartitionNumber("SELECT /*+ REBALANCE(c1) */ * FROM v", 2, 4)
           // V2 partition sizes: [162, 54, 0, 162, 162]; Cell: [198, 66, 0, 198, 198]
