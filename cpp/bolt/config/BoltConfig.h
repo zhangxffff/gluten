@@ -76,8 +76,6 @@ const std::string kAbandonBuildNoDupHashMinPct = "spark.gluten.sql.columnar.back
 
 // execution
 const std::string kGlutenEnableParallel = "spark.gluten.parallel.enabled";
-const std::string kEliminateRedundantProject = "spark.gluten.sql.columnar.backend.bolt.eliminateRedundantProject";
-const bool kEliminateRedundantProjectDefault = true;
 const std::string kBloomFilterExpectedNumItems = "spark.gluten.sql.columnar.backend.bolt.bloomFilter.expectedNumItems";
 const std::string kBloomFilterNumBits = "spark.gluten.sql.columnar.backend.bolt.bloomFilter.numBits";
 const std::string kBloomFilterMaxNumBits = "spark.gluten.sql.columnar.backend.bolt.bloomFilter.maxNumBits";

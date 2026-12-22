@@ -91,8 +91,7 @@ WholeStageResultIterator::WholeStageResultIterator(
     const std::string spillDir,
     const std::unordered_map<std::string, std::string>& confMap,
     const SparkTaskInfo& taskInfo,
-    std::unordered_map<bytedance::bolt::core::PlanNodeId, std::vector<bytedance::bolt::core::PlanNodeId>>
-        elidedNodeIdsAfter)
+    std::unordered_map<bytedance::bolt::core::PlanNodeId, uint32_t> elidedProjectCounts)
     : memoryManager_(memoryManager),
       spillDir_(spillDir),
       boltCfg_(
@@ -102,7 +101,7 @@ WholeStageResultIterator::WholeStageResultIterator(
 #ifdef GLUTEN_ENABLE_GPU
       lock_(mutex_, std::defer_lock),
 #endif
-      elidedNodeIdsAfter_(std::move(elidedNodeIdsAfter)),
+      elidedProjectCounts_(std::move(elidedProjectCounts)),
       scanNodeIds_(scanNodeIds),
       scanInfos_(scanInfos),
       streamIds_(streamIds) {
@@ -498,17 +497,37 @@ int64_t WholeStageResultIterator::spillFixedSize(int64_t size) {
   return shrunken;
 }
 
+void WholeStageResultIterator::populateElidedPlanStats(
+    std::unordered_map<bolt::core::PlanNodeId, bolt::exec::PlanNodeStats>& planStats,
+    const std::unordered_map<bolt::core::PlanNodeId, uint32_t>& elidedProjectCounts) {
+  for (const auto& [srcId, count] : elidedProjectCounts) {
+    const auto srcIt = planStats.find(srcId);
+    if (srcIt == planStats.end()) {
+      continue;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      auto opStat = std::make_unique<bolt::exec::PlanNodeStats>();
+      opStat->inputRows = opStat->outputRows = srcIt->second.outputRows;
+      opStat->inputVectors = opStat->outputVectors = srcIt->second.outputVectors;
+      opStat->inputBytes = opStat->outputBytes = srcIt->second.outputBytes;
+      bolt::exec::PlanNodeStats nodeStat;
+      nodeStat.operatorStats.emplace("FilterProject", std::move(opStat));
+      planStats.emplace(elidedPlanNodeId(srcId, i), std::move(nodeStat));
+    }
+  }
+}
+
 void WholeStageResultIterator::appendElidedNodeIds(
     const bolt::core::PlanNodeId& planNodeId,
     std::vector<bolt::core::PlanNodeId>& nodeIds) {
-  auto it = elidedNodeIdsAfter_.find(planNodeId);
-  if (it == elidedNodeIdsAfter_.end()) {
+  const auto it = elidedProjectCounts_.find(planNodeId);
+  if (it == elidedProjectCounts_.end()) {
     return;
   }
-  for (const auto& elidedId : it->second) {
+  for (uint32_t i = 0; i < it->second; ++i) {
+    auto elidedId = elidedPlanNodeId(planNodeId, i);
     omittedNodeIds_.insert(elidedId);
-    elidedOutputSource_[elidedId] = planNodeId;
-    nodeIds.emplace_back(elidedId);
+    nodeIds.emplace_back(std::move(elidedId));
   }
 }
 
@@ -645,9 +664,9 @@ void WholeStageResultIterator::collectMetrics() {
   }
 
   auto planStats = bolt::exec::toPlanStats(taskStats);
+  populateElidedPlanStats(planStats, elidedProjectCounts_);
   try {
-    metrics_ =
-        bolt_metrics::toMetrics(planStats, orderedNodeIds_, omittedNodeIds_, loadLazyVectorTime_, elidedOutputSource_);
+    metrics_ = bolt_metrics::toMetrics(planStats, orderedNodeIds_, omittedNodeIds_, loadLazyVectorTime_);
   } catch (const std::runtime_error&) {
     LOG(WARNING) << "Plan Node: " << std::endl << boltPlan_->toString(true, true);
     throw;

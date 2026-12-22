@@ -50,9 +50,7 @@ inline std::unique_ptr<Metrics> toMetrics(
     const PlanStats& planStats,
     const std::vector<bytedance::bolt::core::PlanNodeId>& orderedNodeIds,
     const std::unordered_set<bytedance::bolt::core::PlanNodeId>& omittedNodeIds,
-    int64_t loadLazyVectorTime,
-    const std::unordered_map<bytedance::bolt::core::PlanNodeId, bytedance::bolt::core::PlanNodeId>& elidedOutputSource =
-        {}) {
+    int64_t loadLazyVectorTime) {
   folly::dynamic orderedNodeIdsJson = folly::dynamic::array();
   folly::dynamic omittedNodeIdsJson = folly::dynamic::array();
   folly::dynamic nodeStatsJson = folly::dynamic::object();
@@ -62,24 +60,6 @@ inline std::unique_ptr<Metrics> toMetrics(
     orderedNodeIdsJson.push_back(nodeId);
     const auto statsIt = planStats.find(nodeId);
     if (statsIt == planStats.end()) {
-      const auto elidedIt = elidedOutputSource.find(nodeId);
-      if (elidedIt != elidedOutputSource.end()) {
-        const auto srcIt = planStats.find(elidedIt->second);
-        if (srcIt != planStats.end()) {
-          const auto& srcStats = srcIt->second;
-          folly::dynamic operatorStats = folly::dynamic::array();
-          operatorStats.push_back(folly::dynamic::object("inputRows", srcStats.outputRows)(
-              "inputVectors", srcStats.outputVectors)("inputBytes", srcStats.outputBytes)("rawInputRows", 0)(
-              "rawInputBytes", 0)("outputRows", srcStats.outputRows)("outputVectors", srcStats.outputVectors)(
-              "outputBytes", srcStats.outputBytes)("cpuCount", 0)("wallNanos", 0)("peakMemoryBytes", 0)(
-              "numMemoryAllocations", 0)("spilledInputBytes", 0)("spilledBytes", 0)("spilledRows", 0)(
-              "spilledPartitions", 0)("spilledFiles", 0)("physicalWrittenBytes", 0)(
-              "customStats", folly::dynamic::object()));
-          ++statsNum;
-          nodeStatsJson[nodeId] = folly::dynamic::object("operatorStats", operatorStats);
-          continue;
-        }
-      }
       if (omittedNodeIds.find(nodeId) == omittedNodeIds.end()) {
         throw std::runtime_error("Node id cannot be found in plan status: " + nodeId);
       }

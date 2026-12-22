@@ -186,10 +186,9 @@ class SubstraitToBoltPlanConverter {
     return splitInfoMap_;
   }
 
-  /// Return elided plan node IDs grouped by the surviving plan node ID they were folded into,
-  /// ordered bottom-up (innermost elided node first).
-  const std::unordered_map<core::PlanNodeId, std::vector<core::PlanNodeId>>& elidedNodeIdsAfter() const {
-    return elidedNodeIdsAfter_;
+  /// Return the count of elided ProjectRel nodes folded into each surviving plan node ID.
+  const std::unordered_map<core::PlanNodeId, uint32_t>& elidedProjectCounts() const {
+    return elidedProjectCounts_;
   }
 
   /// Used to insert certain plan node as input. The plan node
@@ -265,10 +264,6 @@ class SubstraitToBoltPlanConverter {
   /// starting from zero.
   std::string nextPlanNodeId();
 
-  /// Returns unique ID with a non-numeric prefix for elided plan nodes so
-  /// numeric ID scans (e.g., SparkShuffleWriterNode) never collide with them.
-  std::string nextElidedPlanNodeId();
-
   /// Attempt to fold a pure column-pruning/reordering projection into childNode
   /// or elide an identity projection. Returns nullptr if folding is not safe.
   core::PlanNodePtr tryFoldPureColumnProjection(
@@ -337,8 +332,7 @@ class SubstraitToBoltPlanConverter {
 
   bool useIcuRegex_ = false;
 
-  int elidedPlanNodeId_ = 0;
-  std::unordered_map<core::PlanNodeId, std::vector<core::PlanNodeId>> elidedNodeIdsAfter_;
+  std::unordered_map<core::PlanNodeId, uint32_t> elidedProjectCounts_;
 };
 
 } // namespace gluten

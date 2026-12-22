@@ -520,10 +520,6 @@ core::PlanNodePtr SubstraitToBoltPlanConverter::toBoltPlan(const ::substrait::Ag
 core::PlanNodePtr SubstraitToBoltPlanConverter::tryFoldPureColumnProjection(
     const core::PlanNodePtr& childNode,
     const std::vector<core::TypedExprPtr>& expressions) {
-  if (!boltCfg_->get<bool>(kEliminateRedundantProject, kEliminateRedundantProjectDefault)) {
-    return nullptr;
-  }
-
   const auto& inputType = childNode->outputType();
   std::vector<column_index_t> selectedIndices;
   selectedIndices.reserve(expressions.size());
@@ -562,7 +558,7 @@ core::PlanNodePtr SubstraitToBoltPlanConverter::tryFoldPureColumnProjection(
   // because Bolt LocalPlanner already fuses FilterNode + ProjectNode into one
   // FilterProject and WholeStageResultIterator omits FilterNode metrics.
   if (isIdentity && std::dynamic_pointer_cast<const core::FilterNode>(childNode) == nullptr) {
-    elidedNodeIdsAfter_[childNode->id()].emplace_back(nextElidedPlanNodeId());
+    ++elidedProjectCounts_[childNode->id()];
     return childNode;
   }
 
@@ -607,7 +603,7 @@ core::PlanNodePtr SubstraitToBoltPlanConverter::tryFoldPureColumnProjection(
         hashJoin->sources()[0],
         hashJoin->sources()[1],
         buildPrunedOutputType());
-    elidedNodeIdsAfter_[hashJoin->id()].emplace_back(nextElidedPlanNodeId());
+    ++elidedProjectCounts_[hashJoin->id()];
     return foldedJoin;
   }
 
@@ -622,7 +618,7 @@ core::PlanNodePtr SubstraitToBoltPlanConverter::tryFoldPureColumnProjection(
         mergeJoin->sources()[0],
         mergeJoin->sources()[1],
         buildPrunedOutputType());
-    elidedNodeIdsAfter_[mergeJoin->id()].emplace_back(nextElidedPlanNodeId());
+    ++elidedProjectCounts_[mergeJoin->id()];
     return foldedJoin;
   }
 
@@ -636,7 +632,7 @@ core::PlanNodePtr SubstraitToBoltPlanConverter::tryFoldPureColumnProjection(
     }
     auto foldedJoin = std::make_shared<core::NestedLoopJoinNode>(
         nlj->id(), joinType, nlj->joinCondition(), nlj->sources()[0], nlj->sources()[1], buildPrunedOutputType());
-    elidedNodeIdsAfter_[nlj->id()].emplace_back(nextElidedPlanNodeId());
+    ++elidedProjectCounts_[nlj->id()];
     return foldedJoin;
   }
 
@@ -661,7 +657,7 @@ core::PlanNodePtr SubstraitToBoltPlanConverter::tryFoldPureColumnProjection(
     }
     auto foldedProject = std::make_shared<core::ProjectNode>(
         prevProject->id(), std::move(newNames), std::move(newExprs), prevProject->sources()[0]);
-    elidedNodeIdsAfter_[prevProject->id()].emplace_back(nextElidedPlanNodeId());
+    ++elidedProjectCounts_[prevProject->id()];
     return foldedProject;
   }
 
@@ -1709,10 +1705,6 @@ std::string SubstraitToBoltPlanConverter::nextPlanNodeId() {
   auto id = fmt::format("{}", planNodeId_);
   planNodeId_++;
   return id;
-}
-
-std::string SubstraitToBoltPlanConverter::nextElidedPlanNodeId() {
-  return fmt::format("elided_{}", elidedPlanNodeId_++);
 }
 
 void SubstraitToBoltPlanConverter::constructFunctionMap(const ::substrait::Plan& substraitPlan) {

@@ -28,6 +28,7 @@
 #include "utils/Metrics.h"
 // #include "bolt/connectors/hive/iceberg/IcebergSplit.h"
 #include "bolt/core/PlanNode.h"
+#include "bolt/exec/PlanNodeStats.h"
 #include "bolt/exec/Task.h"
 #include "bolt/shuffle/sparksql/ShuffleWriterNode.h"
 
@@ -44,8 +45,17 @@ class WholeStageResultIterator : public SplitAwareColumnarBatchIterator {
       const std::string spillDir,
       const std::unordered_map<std::string, std::string>& confMap,
       const SparkTaskInfo& taskInfo,
-      std::unordered_map<bytedance::bolt::core::PlanNodeId, std::vector<bytedance::bolt::core::PlanNodeId>>
-          elidedNodeIdsAfter = {});
+      std::unordered_map<bytedance::bolt::core::PlanNodeId, uint32_t> elidedProjectCounts = {});
+
+  static bytedance::bolt::core::PlanNodeId elidedPlanNodeId(
+      const bytedance::bolt::core::PlanNodeId& srcId,
+      uint32_t index) {
+    return "elided_" + srcId + "_" + std::to_string(index);
+  }
+
+  static void populateElidedPlanStats(
+      std::unordered_map<bytedance::bolt::core::PlanNodeId, bytedance::bolt::exec::PlanNodeStats>& planStats,
+      const std::unordered_map<bytedance::bolt::core::PlanNodeId, uint32_t>& elidedProjectCounts);
 
   virtual ~WholeStageResultIterator() {
     if (task_ != nullptr && task_->isRunning()) {
@@ -152,9 +162,7 @@ class WholeStageResultIterator : public SplitAwareColumnarBatchIterator {
 
   /// Node ids should be omitted in metrics.
   std::unordered_set<bytedance::bolt::core::PlanNodeId> omittedNodeIds_;
-  std::unordered_map<bytedance::bolt::core::PlanNodeId, std::vector<bytedance::bolt::core::PlanNodeId>>
-      elidedNodeIdsAfter_;
-  std::unordered_map<bytedance::bolt::core::PlanNodeId, bytedance::bolt::core::PlanNodeId> elidedOutputSource_;
+  std::unordered_map<bytedance::bolt::core::PlanNodeId, uint32_t> elidedProjectCounts_;
   std::vector<bytedance::bolt::core::PlanNodeId> scanNodeIds_;
   std::vector<std::shared_ptr<SplitInfo>> scanInfos_;
   std::vector<bytedance::bolt::core::PlanNodeId> streamIds_;

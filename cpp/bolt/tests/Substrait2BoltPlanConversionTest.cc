@@ -27,7 +27,7 @@
 #include "bolt/type/Type.h"
 #include "compute/BoltMetrics.h"
 #include "compute/BoltPlanConverter.h"
-#include "config/BoltConfig.h"
+#include "compute/WholeStageResultIterator.h"
 #include "substrait/SubstraitToBoltPlan.h"
 
 #include <folly/json.h>
@@ -299,265 +299,230 @@ TEST_F(Substrait2BoltPlanConversionTest, q6) {
 
 namespace {
 
-void addI32Schema(
-    ::substrait::ReadRel* readRel,
+void addFn(::substrait::Plan* plan, uint32_t anchor, const std::string& name) {
+  auto* ext = plan->add_extensions()->mutable_extension_function();
+  ext->set_function_anchor(anchor);
+  ext->set_name(name);
+}
+
+::substrait::Expression* makeFieldRef(::substrait::Expression* expr, int32_t idx) {
+  expr->mutable_selection()->mutable_direct_reference()->mutable_struct_field()->set_field(idx);
+  return expr;
+}
+
+::substrait::Rel* makeVirtualRead(
     const std::vector<std::string>& names,
     const std::vector<std::vector<int32_t>>& columns) {
-  auto* schema = readRel->mutable_base_schema();
+  auto* rel = new ::substrait::Rel();
+  auto* read = rel->mutable_read();
+  auto* schema = read->mutable_base_schema();
   auto* structType = schema->mutable_struct_();
   for (const auto& name : names) {
     schema->add_names(name);
-    auto* t = structType->add_types();
-    t->mutable_i32()->set_nullability(::substrait::Type::NULLABILITY_NULLABLE);
+    structType->add_types()->mutable_i32()->set_nullability(::substrait::Type::NULLABILITY_NULLABLE);
   }
   if (!columns.empty()) {
-    auto* vt = readRel->mutable_virtual_table();
-    auto* row = vt->add_expressions();
+    auto* row = read->mutable_virtual_table()->add_expressions();
     for (const auto& col : columns) {
       for (int32_t v : col) {
         row->add_fields()->mutable_literal()->set_i32(v);
       }
     }
   }
-}
-
-void setJoinParamOpt(::substrait::extensions::AdvancedExtension* ext, const std::string& params) {
-  google::protobuf::StringValue msg;
-  msg.set_value(params);
-  ext->add_optimization()->PackFrom(msg);
-}
-
-void addEqFunction(::substrait::Plan* plan, uint32_t anchor) {
-  auto* ext = plan->add_extensions()->mutable_extension_function();
-  ext->set_function_anchor(anchor);
-  ext->set_name("equal:opt_i32_i32");
-}
-
-void addAddFunction(::substrait::Plan* plan, uint32_t anchor) {
-  auto* ext = plan->add_extensions()->mutable_extension_function();
-  ext->set_function_anchor(anchor);
-  ext->set_name("add:opt_i32_i32");
-}
-
-void addGtFunction(::substrait::Plan* plan, uint32_t anchor) {
-  auto* ext = plan->add_extensions()->mutable_extension_function();
-  ext->set_function_anchor(anchor);
-  ext->set_name("gt:opt_i32_i32");
-}
-
-::substrait::Expression* makeFieldRef(::substrait::Expression* expr, int32_t fieldIdx) {
-  expr->mutable_selection()->mutable_direct_reference()->mutable_struct_field()->set_field(fieldIdx);
-  return expr;
-}
-
-void setEqJoinExpr(::substrait::Expression* expr, uint32_t eqAnchor, int32_t leftIdx, int32_t rightIdx) {
-  auto* fn = expr->mutable_scalar_function();
-  fn->set_function_reference(eqAnchor);
-  fn->mutable_output_type()->mutable_bool_()->set_nullability(::substrait::Type::NULLABILITY_NULLABLE);
-  makeFieldRef(fn->add_arguments()->mutable_value(), leftIdx);
-  makeFieldRef(fn->add_arguments()->mutable_value(), rightIdx);
-}
-
-::substrait::Rel* wrapPureEmitProject(::substrait::Rel* inputRel, const std::vector<int32_t>& mapping) {
-  auto* projRel = new ::substrait::Rel();
-  auto* p = projRel->mutable_project();
-  p->set_allocated_input(inputRel);
-  auto* emit = p->mutable_common()->mutable_emit();
-  for (int32_t idx : mapping) {
-    emit->add_output_mapping(idx);
-  }
-  return projRel;
-}
-
-::substrait::Rel* wrapBinaryAddProject(
-    ::substrait::Rel* inputRel,
-    uint32_t addAnchor,
-    int32_t leftIdx,
-    int32_t rightIdx,
-    const std::vector<int32_t>& emitMapping) {
-  auto* projRel = new ::substrait::Rel();
-  auto* p = projRel->mutable_project();
-  p->set_allocated_input(inputRel);
-  auto* expr = p->add_expressions();
-  auto* fn = expr->mutable_scalar_function();
-  fn->set_function_reference(addAnchor);
-  fn->mutable_output_type()->mutable_i32()->set_nullability(::substrait::Type::NULLABILITY_NULLABLE);
-  makeFieldRef(fn->add_arguments()->mutable_value(), leftIdx);
-  makeFieldRef(fn->add_arguments()->mutable_value(), rightIdx);
-  auto* emit = p->mutable_common()->mutable_emit();
-  for (int32_t idx : emitMapping) {
-    emit->add_output_mapping(idx);
-  }
-  return projRel;
+  return rel;
 }
 
 ::substrait::Rel* makeJoinRel(
-    ::substrait::Rel* leftRel,
-    ::substrait::Rel* rightRel,
+    ::substrait::Rel* left,
+    ::substrait::Rel* right,
     ::substrait::JoinRel::JoinType joinType,
     uint32_t eqAnchor,
-    int32_t leftKeyIdx,
-    int32_t rightKeyIdx,
+    int32_t leftKey,
+    int32_t rightKey,
     const std::string& joinParams = "") {
   auto* rel = new ::substrait::Rel();
   auto* j = rel->mutable_join();
-  j->set_allocated_left(leftRel);
-  j->set_allocated_right(rightRel);
+  j->set_allocated_left(left);
+  j->set_allocated_right(right);
   j->set_type(joinType);
-  setEqJoinExpr(j->mutable_expression(), eqAnchor, leftKeyIdx, rightKeyIdx);
+  auto* fn = j->mutable_expression()->mutable_scalar_function();
+  fn->set_function_reference(eqAnchor);
+  fn->mutable_output_type()->mutable_bool_()->set_nullability(::substrait::Type::NULLABILITY_NULLABLE);
+  makeFieldRef(fn->add_arguments()->mutable_value(), leftKey);
+  makeFieldRef(fn->add_arguments()->mutable_value(), rightKey);
   if (!joinParams.empty()) {
-    setJoinParamOpt(j->mutable_advanced_extension(), joinParams);
+    google::protobuf::StringValue msg;
+    msg.set_value(joinParams);
+    j->mutable_advanced_extension()->add_optimization()->PackFrom(msg);
   }
   return rel;
 }
 
-::substrait::Rel* makeReadVirtualI32(
-    const std::vector<std::string>& names,
-    const std::vector<std::vector<int32_t>>& columns) {
+::substrait::Rel* wrapEmitProject(::substrait::Rel* input, const std::vector<int32_t>& mapping) {
   auto* rel = new ::substrait::Rel();
-  addI32Schema(rel->mutable_read(), names, columns);
+  auto* p = rel->mutable_project();
+  p->set_allocated_input(input);
+  auto* emit = p->mutable_common()->mutable_emit();
+  for (int32_t idx : mapping) {
+    emit->add_output_mapping(idx);
+  }
+  return rel;
+}
+
+::substrait::Rel* wrapAddProject(
+    ::substrait::Rel* input,
+    uint32_t addAnchor,
+    int32_t lhs,
+    int32_t rhs,
+    const std::vector<int32_t>& mapping) {
+  auto* rel = wrapEmitProject(input, mapping);
+  auto* fn = rel->mutable_project()->add_expressions()->mutable_scalar_function();
+  fn->set_function_reference(addAnchor);
+  fn->mutable_output_type()->mutable_i32()->set_nullability(::substrait::Type::NULLABILITY_NULLABLE);
+  makeFieldRef(fn->add_arguments()->mutable_value(), lhs);
+  makeFieldRef(fn->add_arguments()->mutable_value(), rhs);
   return rel;
 }
 
 } // namespace
 
-TEST_F(Substrait2BoltPlanConversionTest, foldHashJoinPostAndUpperPureProject) {
-  ::substrait::Plan plan;
-  addEqFunction(&plan, 1);
-  // left: (k, lv) -> cols 0, 1; right: (rk, rv) -> cols 2, 3
-  auto* left = makeReadVirtualI32({"lk", "lv"}, {{1, 2, 3}, {10, 20, 30}});
-  auto* right = makeReadVirtualI32({"rk", "rv"}, {{2, 3}, {200, 300}});
-  auto* join = makeJoinRel(left, right, ::substrait::JoinRel::JOIN_TYPE_INNER, 1, 0, 2);
-  // Join postProjection reorders/prunes to [rv, lv, lk] (3 cols), then upper Project prunes to [rv, lv] (2 cols).
-  auto* postProj = wrapPureEmitProject(join, {3, 1, 0});
-  auto* upperProj = wrapPureEmitProject(postProj, {0, 1});
-  plan.add_relations()->mutable_root()->set_allocated_input(upperProj);
-
-  BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
-  auto boltPlan = converter.toBoltPlan(plan, {});
-
-  auto hashJoin = std::dynamic_pointer_cast<const core::HashJoinNode>(boltPlan);
-  ASSERT_NE(hashJoin, nullptr) << boltPlan->toString(true, true);
-  ASSERT_EQ(hashJoin->outputType()->size(), 2);
-  EXPECT_EQ(hashJoin->outputType()->nameOf(0), "n1_1");
-  EXPECT_EQ(hashJoin->outputType()->nameOf(1), "n0_1");
-
-  auto it = converter.elidedNodeIdsAfter().find(hashJoin->id());
-  ASSERT_NE(it, converter.elidedNodeIdsAfter().end());
-  EXPECT_EQ(it->second.size(), 2);
-
-  auto expected = makeRowVector({
-      makeFlatVector<int32_t>({200, 300}),
-      makeFlatVector<int32_t>({20, 30}),
-  });
-  exec::test::AssertQueryBuilder(boltPlan).assertResults(expected);
-}
-
-TEST_F(Substrait2BoltPlanConversionTest, foldHashJoinZeroOutputColumns) {
-  ::substrait::Plan plan;
-  addEqFunction(&plan, 1);
-  auto* left = makeReadVirtualI32({"lk", "lv"}, {{1, 2, 3}, {10, 20, 30}});
-  auto* right = makeReadVirtualI32({"rk", "rv"}, {{2, 3, 2}, {200, 300, 201}});
-  auto* join = makeJoinRel(left, right, ::substrait::JoinRel::JOIN_TYPE_INNER, 1, 0, 2);
-  auto* emptyProj = wrapPureEmitProject(join, {});
-  plan.add_relations()->mutable_root()->set_allocated_input(emptyProj);
-
-  BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
-  auto boltPlan = converter.toBoltPlan(plan, {});
-
-  auto hashJoin = std::dynamic_pointer_cast<const core::HashJoinNode>(boltPlan);
-  ASSERT_NE(hashJoin, nullptr) << boltPlan->toString(true, true);
-  EXPECT_EQ(hashJoin->outputType()->size(), 0);
-
-  auto result = exec::test::AssertQueryBuilder(boltPlan).copyResults(pool());
-  ASSERT_NE(result, nullptr);
-  EXPECT_EQ(result->type()->size(), 0);
-  EXPECT_EQ(result->size(), 3);
-}
-
-TEST_F(Substrait2BoltPlanConversionTest, foldLeftSemiProjectAndUniqueMatchNames) {
-  // Case 1: exists stays last -> folds cleanly.
+TEST_F(Substrait2BoltPlanConversionTest, foldJoinPureProjections) {
+  // HashJoin: postProjection + upper pure Project both fold into HashJoinNode.
   {
     ::substrait::Plan plan;
-    addEqFunction(&plan, 1);
-    auto* left = makeReadVirtualI32({"lk", "lv"}, {{1, 2}, {10, 20}});
-    auto* right = makeReadVirtualI32({"rk"}, {{2}});
-    auto* join = makeJoinRel(
-        left, right, ::substrait::JoinRel::JOIN_TYPE_LEFT_SEMI, 1, 0, 2, "JoinParameters:isExistenceJoin=1\n");
-    auto* proj = wrapPureEmitProject(join, {1, 2});
-    plan.add_relations()->mutable_root()->set_allocated_input(proj);
+    addFn(&plan, 1, "equal:opt_i32_i32");
+    auto* left = makeVirtualRead({"lk", "lv"}, {{1, 2, 3}, {10, 20, 30}});
+    auto* right = makeVirtualRead({"rk", "rv"}, {{2, 3}, {200, 300}});
+    auto* join = makeJoinRel(left, right, ::substrait::JoinRel::JOIN_TYPE_INNER, 1, 0, 2);
+    auto* upper = wrapEmitProject(wrapEmitProject(join, {3, 1, 0}), {0, 1});
+    plan.add_relations()->mutable_root()->set_allocated_input(upper);
 
     BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
     auto boltPlan = converter.toBoltPlan(plan, {});
     auto hashJoin = std::dynamic_pointer_cast<const core::HashJoinNode>(boltPlan);
     ASSERT_NE(hashJoin, nullptr) << boltPlan->toString(true, true);
     ASSERT_EQ(hashJoin->outputType()->size(), 2);
-    EXPECT_EQ(hashJoin->outputType()->childAt(1), BOOLEAN());
+    EXPECT_EQ(hashJoin->outputType()->nameOf(0), "n1_1");
+    EXPECT_EQ(hashJoin->outputType()->nameOf(1), "n0_1");
+    EXPECT_EQ(converter.elidedProjectCounts().at(hashJoin->id()), 2);
 
-    auto expected = makeRowVector({
-        makeFlatVector<int32_t>({10, 20}),
-        makeFlatVector<bool>({false, true}),
-    });
+    auto expected = makeRowVector({makeFlatVector<int32_t>({200, 300}), makeFlatVector<int32_t>({20, 30})});
     exec::test::AssertQueryBuilder(boltPlan).assertResults(expected);
   }
 
-  // Case 2: exists moved before another column -> must keep ProjectNode.
+  // HashJoin: zero output columns.
   {
     ::substrait::Plan plan;
-    addEqFunction(&plan, 1);
-    auto* left = makeReadVirtualI32({"lk", "lv"}, {{1, 2}, {10, 20}});
-    auto* right = makeReadVirtualI32({"rk"}, {{2}});
-    auto* join = makeJoinRel(
-        left, right, ::substrait::JoinRel::JOIN_TYPE_LEFT_SEMI, 1, 0, 2, "JoinParameters:isExistenceJoin=1\n");
-    auto* proj = wrapPureEmitProject(join, {2, 1});
-    plan.add_relations()->mutable_root()->set_allocated_input(proj);
+    addFn(&plan, 1, "equal:opt_i32_i32");
+    auto* left = makeVirtualRead({"lk", "lv"}, {{1, 2, 3}, {10, 20, 30}});
+    auto* right = makeVirtualRead({"rk", "rv"}, {{2, 3, 2}, {200, 300, 201}});
+    auto* join = makeJoinRel(left, right, ::substrait::JoinRel::JOIN_TYPE_INNER, 1, 0, 2);
+    plan.add_relations()->mutable_root()->set_allocated_input(wrapEmitProject(join, {}));
 
     BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
     auto boltPlan = converter.toBoltPlan(plan, {});
-    EXPECT_NE(std::dynamic_pointer_cast<const core::ProjectNode>(boltPlan), nullptr);
+    auto hashJoin = std::dynamic_pointer_cast<const core::HashJoinNode>(boltPlan);
+    ASSERT_NE(hashJoin, nullptr) << boltPlan->toString(true, true);
+    EXPECT_EQ(hashJoin->outputType()->size(), 0);
+    auto result = exec::test::AssertQueryBuilder(boltPlan).copyResults(pool());
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->size(), 3);
   }
 
-  // Case 3: exists dropped -> must keep ProjectNode.
+  // MergeJoin (isSMJ=1).
   {
     ::substrait::Plan plan;
-    addEqFunction(&plan, 1);
-    auto* left = makeReadVirtualI32({"lk", "lv"}, {{1, 2}, {10, 20}});
-    auto* right = makeReadVirtualI32({"rk"}, {{2}});
-    auto* join = makeJoinRel(
-        left, right, ::substrait::JoinRel::JOIN_TYPE_LEFT_SEMI, 1, 0, 2, "JoinParameters:isExistenceJoin=1\n");
-    auto* proj = wrapPureEmitProject(join, {1});
-    plan.add_relations()->mutable_root()->set_allocated_input(proj);
+    addFn(&plan, 1, "equal:opt_i32_i32");
+    auto* left = makeVirtualRead({"lk", "lv"}, {{1, 2}, {10, 20}});
+    auto* right = makeVirtualRead({"rk", "rv"}, {{2, 3}, {200, 300}});
+    auto* join = makeJoinRel(left, right, ::substrait::JoinRel::JOIN_TYPE_INNER, 1, 0, 2, "JoinParameters:isSMJ=1\n");
+    plan.add_relations()->mutable_root()->set_allocated_input(wrapEmitProject(join, {3, 1}));
 
     BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
     auto boltPlan = converter.toBoltPlan(plan, {});
-    EXPECT_NE(std::dynamic_pointer_cast<const core::ProjectNode>(boltPlan), nullptr);
+    ASSERT_NE(std::dynamic_pointer_cast<const core::MergeJoinNode>(boltPlan), nullptr);
+    auto expected = makeRowVector({makeFlatVector<int32_t>({200}), makeFlatVector<int32_t>({20})});
+    exec::test::AssertQueryBuilder(boltPlan).assertResults(expected);
   }
 
-  // Case 4: joining two LeftSemiProject joins must produce unique exists_<id> names.
+  // NestedLoopJoin.
   {
     ::substrait::Plan plan;
-    addEqFunction(&plan, 1);
-    auto* l1 = makeReadVirtualI32({"lk1"}, {{1, 2}});
-    auto* r1 = makeReadVirtualI32({"rk1"}, {{2}});
-    auto* j1 =
-        makeJoinRel(l1, r1, ::substrait::JoinRel::JOIN_TYPE_LEFT_SEMI, 1, 0, 1, "JoinParameters:isExistenceJoin=1\n");
-
-    auto* l2 = makeReadVirtualI32({"lk2"}, {{1, 2}});
-    auto* r2 = makeReadVirtualI32({"rk2"}, {{1}});
-    auto* j2 =
-        makeJoinRel(l2, r2, ::substrait::JoinRel::JOIN_TYPE_LEFT_SEMI, 1, 0, 1, "JoinParameters:isExistenceJoin=1\n");
-
-    auto* outerJoin = makeJoinRel(j1, j2, ::substrait::JoinRel::JOIN_TYPE_INNER, 1, 0, 2);
-    auto* proj = wrapPureEmitProject(outerJoin, {0, 1, 3});
-    plan.add_relations()->mutable_root()->set_allocated_input(proj);
+    auto* nljRel = new ::substrait::Rel();
+    auto* nlj = nljRel->mutable_nested_loop_join();
+    nlj->set_allocated_left(makeVirtualRead({"lk", "lv"}, {{1, 2}, {10, 20}}));
+    nlj->set_allocated_right(makeVirtualRead({"rk", "rv"}, {{5}, {50}}));
+    nlj->set_type(::substrait::NestedLoopJoinRel::JOIN_TYPE_INNER);
+    plan.add_relations()->mutable_root()->set_allocated_input(wrapEmitProject(nljRel, {3, 1}));
 
     BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
     auto boltPlan = converter.toBoltPlan(plan, {});
-    auto outerHashJoin = std::dynamic_pointer_cast<const core::HashJoinNode>(boltPlan);
-    ASSERT_NE(outerHashJoin, nullptr) << boltPlan->toString(true, true);
-    ASSERT_EQ(outerHashJoin->outputType()->size(), 3);
-    EXPECT_NE(outerHashJoin->outputType()->nameOf(1), outerHashJoin->outputType()->nameOf(2));
+    ASSERT_NE(std::dynamic_pointer_cast<const core::NestedLoopJoinNode>(boltPlan), nullptr);
+    auto expected = makeRowVector({makeFlatVector<int32_t>({50, 50}), makeFlatVector<int32_t>({10, 20})});
+    exec::test::AssertQueryBuilder(boltPlan).assertResults(expected);
+  }
+}
 
+TEST_F(Substrait2BoltPlanConversionTest, foldSemiJoinAndGuards) {
+  auto makeSemiPlan = [](const std::vector<int32_t>& mapping) {
+    ::substrait::Plan plan;
+    addFn(&plan, 1, "equal:opt_i32_i32");
+    auto* join = makeJoinRel(
+        makeVirtualRead({"lk", "lv"}, {{1, 2}, {10, 20}}),
+        makeVirtualRead({"rk"}, {{2}}),
+        ::substrait::JoinRel::JOIN_TYPE_LEFT_SEMI,
+        1,
+        0,
+        2,
+        "JoinParameters:isExistenceJoin=1\n");
+    plan.add_relations()->mutable_root()->set_allocated_input(wrapEmitProject(join, mapping));
+    return plan;
+  };
+
+  // exists stays last -> folds; moved non-last or dropped -> keeps ProjectNode.
+  {
+    auto plan = makeSemiPlan({1, 2});
+    BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
+    auto boltPlan = converter.toBoltPlan(plan, {});
+    ASSERT_NE(std::dynamic_pointer_cast<const core::HashJoinNode>(boltPlan), nullptr);
+    auto expected = makeRowVector({makeFlatVector<int32_t>({10, 20}), makeFlatVector<bool>({false, true})});
+    exec::test::AssertQueryBuilder(boltPlan).assertResults(expected);
+  }
+  for (const auto& mapping : {std::vector<int32_t>{2, 1}, std::vector<int32_t>{1}}) {
+    auto plan = makeSemiPlan(mapping);
+    BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
+    EXPECT_NE(std::dynamic_pointer_cast<const core::ProjectNode>(converter.toBoltPlan(plan, {})), nullptr);
+  }
+
+  // Two LeftSemiProject joins produce unique exists_<id> column names.
+  {
+    ::substrait::Plan plan;
+    addFn(&plan, 1, "equal:opt_i32_i32");
+    auto* j1 = makeJoinRel(
+        makeVirtualRead({"lk1"}, {{1, 2}}),
+        makeVirtualRead({"rk1"}, {{2}}),
+        ::substrait::JoinRel::JOIN_TYPE_LEFT_SEMI,
+        1,
+        0,
+        1,
+        "JoinParameters:isExistenceJoin=1\n");
+    auto* j2 = makeJoinRel(
+        makeVirtualRead({"lk2"}, {{1, 2}}),
+        makeVirtualRead({"rk2"}, {{1}}),
+        ::substrait::JoinRel::JOIN_TYPE_LEFT_SEMI,
+        1,
+        0,
+        1,
+        "JoinParameters:isExistenceJoin=1\n");
+    auto* outer = makeJoinRel(j1, j2, ::substrait::JoinRel::JOIN_TYPE_INNER, 1, 0, 2);
+    plan.add_relations()->mutable_root()->set_allocated_input(wrapEmitProject(outer, {0, 1, 3}));
+
+    BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
+    auto boltPlan = converter.toBoltPlan(plan, {});
+    auto hashJoin = std::dynamic_pointer_cast<const core::HashJoinNode>(boltPlan);
+    ASSERT_NE(hashJoin, nullptr);
+    ASSERT_EQ(hashJoin->outputType()->size(), 3);
+    EXPECT_NE(hashJoin->outputType()->nameOf(1), hashJoin->outputType()->nameOf(2));
     auto expected = makeRowVector({
         makeFlatVector<int32_t>({1, 2}),
         makeFlatVector<bool>({false, true}),
@@ -565,169 +530,87 @@ TEST_F(Substrait2BoltPlanConversionTest, foldLeftSemiProjectAndUniqueMatchNames)
     });
     exec::test::AssertQueryBuilder(boltPlan).assertResults(expected);
   }
-}
 
-TEST_F(Substrait2BoltPlanConversionTest, doNotFoldRightSemiFilterZeroColumns) {
-  ::substrait::Plan plan;
-  addEqFunction(&plan, 1);
-  auto* left = makeReadVirtualI32({"lk"}, {{1, 2}});
-  auto* right = makeReadVirtualI32({"rk"}, {{2}});
-  auto* join = makeJoinRel(left, right, ::substrait::JoinRel::JOIN_TYPE_RIGHT_SEMI, 1, 0, 1);
-  auto* emptyProj = wrapPureEmitProject(join, {});
-  plan.add_relations()->mutable_root()->set_allocated_input(emptyProj);
-
-  BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
-  auto boltPlan = converter.toBoltPlan(plan, {});
-  EXPECT_NE(std::dynamic_pointer_cast<const core::ProjectNode>(boltPlan), nullptr);
-}
-
-TEST_F(Substrait2BoltPlanConversionTest, doNotFoldDuplicateColumns) {
-  ::substrait::Plan plan;
-  addEqFunction(&plan, 1);
-  auto* left = makeReadVirtualI32({"lk", "lv"}, {{1, 2}, {10, 20}});
-  auto* right = makeReadVirtualI32({"rk"}, {{2}});
-  auto* join = makeJoinRel(left, right, ::substrait::JoinRel::JOIN_TYPE_INNER, 1, 0, 2);
-  auto* dupProj = wrapPureEmitProject(join, {1, 1});
-  plan.add_relations()->mutable_root()->set_allocated_input(dupProj);
-
-  BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
-  auto boltPlan = converter.toBoltPlan(plan, {});
-  EXPECT_NE(std::dynamic_pointer_cast<const core::ProjectNode>(boltPlan), nullptr);
-}
-
-TEST_F(Substrait2BoltPlanConversionTest, foldProjectOverProjectRespectsComputedDrop) {
-  // Dropping pure input field -> folds.
+  // RightSemiFilter 0 columns and duplicate output column refs keep ProjectNode.
   {
     ::substrait::Plan plan;
-    addAddFunction(&plan, 1);
-    auto* scan = makeReadVirtualI32({"a", "b"}, {{1, 2}, {3, 4}});
-    // inner emits [a + b, a]
-    auto* inner = wrapBinaryAddProject(scan, 1, 0, 1, {2, 0});
-    // outer keeps only [a + b], dropping pure input field 'a'.
-    auto* outer = wrapPureEmitProject(inner, {0});
-    plan.add_relations()->mutable_root()->set_allocated_input(outer);
+    addFn(&plan, 1, "equal:opt_i32_i32");
+    auto* join = makeJoinRel(
+        makeVirtualRead({"lk"}, {{1, 2}}),
+        makeVirtualRead({"rk"}, {{2}}),
+        ::substrait::JoinRel::JOIN_TYPE_RIGHT_SEMI,
+        1,
+        0,
+        1);
+    plan.add_relations()->mutable_root()->set_allocated_input(wrapEmitProject(join, {}));
+    BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
+    EXPECT_NE(std::dynamic_pointer_cast<const core::ProjectNode>(converter.toBoltPlan(plan, {})), nullptr);
+  }
+  {
+    ::substrait::Plan plan;
+    addFn(&plan, 1, "equal:opt_i32_i32");
+    auto* join = makeJoinRel(
+        makeVirtualRead({"lk", "lv"}, {{1, 2}, {10, 20}}),
+        makeVirtualRead({"rk"}, {{2}}),
+        ::substrait::JoinRel::JOIN_TYPE_INNER,
+        1,
+        0,
+        2);
+    plan.add_relations()->mutable_root()->set_allocated_input(wrapEmitProject(join, {1, 1}));
+    BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
+    EXPECT_NE(std::dynamic_pointer_cast<const core::ProjectNode>(converter.toBoltPlan(plan, {})), nullptr);
+  }
+}
+
+TEST_F(Substrait2BoltPlanConversionTest, foldProjectOverProjectAndFilterGuard) {
+  // Dropping pure input field folds; dropping computed expression keeps outer ProjectNode.
+  {
+    ::substrait::Plan plan;
+    addFn(&plan, 1, "add:opt_i32_i32");
+    auto* inner = wrapAddProject(makeVirtualRead({"a", "b"}, {{1, 2}, {3, 4}}), 1, 0, 1, {2, 0});
+    plan.add_relations()->mutable_root()->set_allocated_input(wrapEmitProject(inner, {0}));
 
     BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
     auto boltPlan = converter.toBoltPlan(plan, {});
     auto proj = std::dynamic_pointer_cast<const core::ProjectNode>(boltPlan);
     ASSERT_NE(proj, nullptr);
     EXPECT_NE(std::dynamic_pointer_cast<const core::ValuesNode>(proj->sources()[0]), nullptr);
-    ASSERT_EQ(proj->outputType()->size(), 1);
-    EXPECT_EQ(converter.elidedNodeIdsAfter().at(proj->id()).size(), 1);
+    EXPECT_EQ(converter.elidedProjectCounts().at(proj->id()), 1);
   }
-
-  // Dropping computed expression -> does NOT fold.
   {
     ::substrait::Plan plan;
-    addAddFunction(&plan, 1);
-    auto* scan = makeReadVirtualI32({"a", "b"}, {{1, 2}, {3, 4}});
-    // inner emits [a + b, a]
-    auto* inner = wrapBinaryAddProject(scan, 1, 0, 1, {2, 0});
-    // outer keeps only [a], dropping computed 'a + b'.
-    auto* outer = wrapPureEmitProject(inner, {1});
-    plan.add_relations()->mutable_root()->set_allocated_input(outer);
+    addFn(&plan, 1, "add:opt_i32_i32");
+    auto* inner = wrapAddProject(makeVirtualRead({"a", "b"}, {{1, 2}, {3, 4}}), 1, 0, 1, {2, 0});
+    plan.add_relations()->mutable_root()->set_allocated_input(wrapEmitProject(inner, {1}));
 
     BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
-    auto boltPlan = converter.toBoltPlan(plan, {});
-    auto outerProj = std::dynamic_pointer_cast<const core::ProjectNode>(boltPlan);
+    auto outerProj = std::dynamic_pointer_cast<const core::ProjectNode>(converter.toBoltPlan(plan, {}));
     ASSERT_NE(outerProj, nullptr);
     EXPECT_NE(std::dynamic_pointer_cast<const core::ProjectNode>(outerProj->sources()[0]), nullptr);
   }
-}
 
-TEST_F(Substrait2BoltPlanConversionTest, doNotFoldIdentityProjectOverFilter) {
-  ::substrait::Plan plan;
-  addGtFunction(&plan, 1);
-  auto* scan = makeReadVirtualI32({"a"}, {{1, 2, 3}});
-  auto* filterRel = new ::substrait::Rel();
-  auto* f = filterRel->mutable_filter();
-  f->set_allocated_input(scan);
-  auto* cond = f->mutable_condition()->mutable_scalar_function();
-  cond->set_function_reference(1);
-  cond->mutable_output_type()->mutable_bool_()->set_nullability(::substrait::Type::NULLABILITY_NULLABLE);
-  makeFieldRef(cond->add_arguments()->mutable_value(), 0);
-  cond->add_arguments()->mutable_value()->mutable_literal()->set_i32(1);
-
-  auto* identityProj = wrapPureEmitProject(filterRel, {0});
-  plan.add_relations()->mutable_root()->set_allocated_input(identityProj);
-
-  BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
-  auto boltPlan = converter.toBoltPlan(plan, {});
-  auto proj = std::dynamic_pointer_cast<const core::ProjectNode>(boltPlan);
-  ASSERT_NE(proj, nullptr);
-  EXPECT_NE(std::dynamic_pointer_cast<const core::FilterNode>(proj->sources()[0]), nullptr);
-}
-
-TEST_F(Substrait2BoltPlanConversionTest, foldMergeJoinAndNestedLoopJoin) {
-  // MergeJoinNode (isSMJ=1).
+  // Identity Project over FilterNode is preserved for FilterProject fusion.
   {
     ::substrait::Plan plan;
-    addEqFunction(&plan, 1);
-    auto* left = makeReadVirtualI32({"lk", "lv"}, {{1, 2}, {10, 20}});
-    auto* right = makeReadVirtualI32({"rk", "rv"}, {{2, 3}, {200, 300}});
-    auto* join = makeJoinRel(left, right, ::substrait::JoinRel::JOIN_TYPE_INNER, 1, 0, 2, "JoinParameters:isSMJ=1\n");
-    auto* proj = wrapPureEmitProject(join, {3, 1});
-    plan.add_relations()->mutable_root()->set_allocated_input(proj);
+    addFn(&plan, 1, "gt:opt_i32_i32");
+    auto* filterRel = new ::substrait::Rel();
+    auto* f = filterRel->mutable_filter();
+    f->set_allocated_input(makeVirtualRead({"a"}, {{1, 2, 3}}));
+    auto* cond = f->mutable_condition()->mutable_scalar_function();
+    cond->set_function_reference(1);
+    cond->mutable_output_type()->mutable_bool_()->set_nullability(::substrait::Type::NULLABILITY_NULLABLE);
+    makeFieldRef(cond->add_arguments()->mutable_value(), 0);
+    cond->add_arguments()->mutable_value()->mutable_literal()->set_i32(1);
+    plan.add_relations()->mutable_root()->set_allocated_input(wrapEmitProject(filterRel, {0}));
 
     BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
-    auto boltPlan = converter.toBoltPlan(plan, {});
-    auto mergeJoin = std::dynamic_pointer_cast<const core::MergeJoinNode>(boltPlan);
-    ASSERT_NE(mergeJoin, nullptr) << boltPlan->toString(true, true);
-    ASSERT_EQ(mergeJoin->outputType()->size(), 2);
-    auto expected = makeRowVector({
-        makeFlatVector<int32_t>({200}),
-        makeFlatVector<int32_t>({20}),
-    });
-    exec::test::AssertQueryBuilder(boltPlan).assertResults(expected);
-  }
-
-  // NestedLoopJoinNode.
-  {
-    ::substrait::Plan plan;
-    auto* left = makeReadVirtualI32({"lk", "lv"}, {{1, 2}, {10, 20}});
-    auto* right = makeReadVirtualI32({"rk", "rv"}, {{5}, {50}});
-    auto* nljRel = new ::substrait::Rel();
-    auto* nlj = nljRel->mutable_nested_loop_join();
-    nlj->set_allocated_left(left);
-    nlj->set_allocated_right(right);
-    nlj->set_type(::substrait::NestedLoopJoinRel::JOIN_TYPE_INNER);
-    auto* proj = wrapPureEmitProject(nljRel, {3, 1});
-    plan.add_relations()->mutable_root()->set_allocated_input(proj);
-
-    BoltPlanConverter converter({}, pool(), boltCfg_.get(), std::nullopt, std::nullopt, true);
-    auto boltPlan = converter.toBoltPlan(plan, {});
-    auto nljNode = std::dynamic_pointer_cast<const core::NestedLoopJoinNode>(boltPlan);
-    ASSERT_NE(nljNode, nullptr) << boltPlan->toString(true, true);
-    ASSERT_EQ(nljNode->outputType()->size(), 2);
-    auto expected = makeRowVector({
-        makeFlatVector<int32_t>({50, 50}),
-        makeFlatVector<int32_t>({10, 20}),
-    });
-    exec::test::AssertQueryBuilder(boltPlan).assertResults(expected);
+    auto proj = std::dynamic_pointer_cast<const core::ProjectNode>(converter.toBoltPlan(plan, {}));
+    ASSERT_NE(proj, nullptr);
+    EXPECT_NE(std::dynamic_pointer_cast<const core::FilterNode>(proj->sources()[0]), nullptr);
   }
 }
 
-TEST_F(Substrait2BoltPlanConversionTest, eliminateRedundantProjectConfigToggle) {
-  ::substrait::Plan plan;
-  addEqFunction(&plan, 1);
-  auto* left = makeReadVirtualI32({"lk", "lv"}, {{1, 2}, {10, 20}});
-  auto* right = makeReadVirtualI32({"rk", "rv"}, {{2}, {200}});
-  auto* join = makeJoinRel(left, right, ::substrait::JoinRel::JOIN_TYPE_INNER, 1, 0, 2);
-  auto* postProj = wrapPureEmitProject(join, {3, 1});
-  plan.add_relations()->mutable_root()->set_allocated_input(postProj);
-
-  auto disabledCfg = std::make_shared<bytedance::bolt::config::ConfigBase>(
-      std::unordered_map<std::string, std::string>{{kEliminateRedundantProject, "false"}});
-  BoltPlanConverter converter({}, pool(), disabledCfg.get(), std::nullopt, std::nullopt, true);
-  auto boltPlan = converter.toBoltPlan(plan, {});
-
-  auto proj = std::dynamic_pointer_cast<const core::ProjectNode>(boltPlan);
-  ASSERT_NE(proj, nullptr);
-  EXPECT_NE(std::dynamic_pointer_cast<const core::HashJoinNode>(proj->sources()[0]), nullptr);
-  EXPECT_TRUE(converter.elidedNodeIdsAfter().empty());
-}
-
-TEST_F(Substrait2BoltPlanConversionTest, elidedMetricsMirrorOutputWithZeroCost) {
+TEST_F(Substrait2BoltPlanConversionTest, elidedProjectMetricsStats) {
   bolt_metrics::PlanStats planStats;
   auto& joinStats = planStats["2"];
   joinStats.outputRows = 42;
@@ -741,14 +624,14 @@ TEST_F(Substrait2BoltPlanConversionTest, elidedMetricsMirrorOutputWithZeroCost) 
   opStats->outputBytes = 1024;
   joinStats.operatorStats["HashProbe"] = std::move(opStats);
 
-  std::vector<core::PlanNodeId> orderedIds{"2", "elided_0"};
-  std::unordered_set<core::PlanNodeId> omittedIds{"elided_0"};
-  std::unordered_map<core::PlanNodeId, core::PlanNodeId> elidedSource{{"elided_0", "2"}};
+  WholeStageResultIterator::populateElidedPlanStats(planStats, {{"2", 1}, {"9", 1}});
+  const auto elidedId2 = WholeStageResultIterator::elidedPlanNodeId("2", 0);
+  const auto elidedId9 = WholeStageResultIterator::elidedPlanNodeId("9", 0);
+  auto metrics = bolt_metrics::toMetrics(planStats, {"2", elidedId2, elidedId9}, {elidedId2, elidedId9}, 0);
+  ASSERT_EQ(metrics->numMetrics, 3);
 
-  auto metrics = bolt_metrics::toMetrics(planStats, orderedIds, omittedIds, 0, elidedSource);
-  ASSERT_EQ(metrics->numMetrics, 2);
   auto parsed = folly::parseJson(metrics->json);
-  const auto& elidedArr = parsed["nodeStats"]["elided_0"]["operatorStats"];
+  const auto& elidedArr = parsed["nodeStats"][elidedId2]["operatorStats"];
   ASSERT_EQ(elidedArr.size(), 1);
   const auto& elided = elidedArr[0];
   EXPECT_EQ(elided["cpuCount"].asInt(), 0);
@@ -758,6 +641,9 @@ TEST_F(Substrait2BoltPlanConversionTest, elidedMetricsMirrorOutputWithZeroCost) 
   EXPECT_EQ(elided["outputRows"].asInt(), 42);
   EXPECT_EQ(elided["outputVectors"].asInt(), 3);
   EXPECT_EQ(elided["outputBytes"].asInt(), 1024);
+
+  ASSERT_EQ(parsed["omittedNodeIds"].size(), 1);
+  EXPECT_EQ(parsed["omittedNodeIds"][0].asString(), elidedId9);
 }
 
 } // namespace gluten
